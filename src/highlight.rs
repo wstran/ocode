@@ -13,6 +13,11 @@ use syntect::util::LinesWithEndings;
 
 const DEFAULT_THEME: &str = "base16-ocean.dark";
 
+/// Limits on colouring a code block inside a document, which happens in one go
+/// while the reader waits.
+const MAX_BLOCK_LINES: usize = 2000;
+const MAX_LINE_LEN: usize = 4096;
+
 /// Popular community color schemes bundled into the binary (sources and
 /// licenses listed in assets/themes/NOTICE). Only their foreground colors are
 /// used; the terminal's own background is always preserved.
@@ -240,6 +245,36 @@ impl SyntaxHighlighter {
         }
 
         out
+    }
+
+    /// A code block in the language its fence names, coloured the way a file of
+    /// that language is. Empty when no grammar goes by the name, and cut short
+    /// past [`MAX_BLOCK_LINES`]: the rest is shown plain.
+    pub fn highlight_tagged(&self, code: &str, tag: &str) -> Vec<Vec<(Style, String)>> {
+        let Some(syntax) = self.syntax_for_tag(tag) else {
+            return Vec::new();
+        };
+
+        let highlighter = Highlighter::new(&self.themes[self.current].1);
+
+        let roles = Roles::for_theme(&highlighter);
+
+        let roles = is_code(syntax).then_some(&roles);
+
+        let mut parse = ParseState::new(syntax);
+
+        let mut hl = HighlightState::new(&highlighter, ScopeStack::new());
+
+        LinesWithEndings::from(code)
+            .take(MAX_BLOCK_LINES)
+            .map(|line| {
+                if line.len() > MAX_LINE_LEN {
+                    return Vec::new();
+                }
+
+                highlight_line(&mut parse, &mut hl, line, &self.syntax_set, &highlighter, roles)
+            })
+            .collect()
     }
 
     /// Resolve the syntax name for a path via its extension / file name so the
@@ -705,7 +740,7 @@ mod tests {
 
             let name = h.theme_names()[i];
 
-            for c in [p.fg, p.dim, p.faint, p.accent, p.second, p.ok, p.warn, p.err, p.selection, p.search_match] {
+            for c in [p.fg, p.dim, p.faint, p.accent, p.second, p.ok, p.warn, p.err, p.code, p.selection, p.search_match] {
                 assert!(matches!(c, Color::Rgb(..)), "chrome color must be solid rgb, got {c:?}");
             }
 
@@ -719,7 +754,7 @@ mod tests {
                 _ => unreachable!("checked above"),
             };
 
-            for (part, c) in [("accent", p.accent), ("second", p.second), ("ok", p.ok), ("warn", p.warn), ("err", p.err)] {
+            for (part, c) in [("accent", p.accent), ("second", p.second), ("ok", p.ok), ("warn", p.warn), ("err", p.err), ("code", p.code)] {
                 let ratio = contrast(rgb(c), bg);
 
                 assert!(ratio >= READABLE, "{name}: {part} {c:?} is only {ratio:.1} against the background");
@@ -1472,6 +1507,9 @@ pub struct UiPalette {
 
     pub err: Color,
 
+    /// A piece of code inside prose.
+    pub code: Color,
+
     pub selection: Color,
 
     /// Background for search matches other than the current one, which stands
@@ -1555,6 +1593,12 @@ impl UiPalette {
             .find(|c| lively(c) && apart(c, accent))
             .unwrap_or_else(|| blend(accent, fg, 0.5));
 
+        let code = ["markup.raw.inline", "string", "constant.numeric", "entity.name.class"]
+            .iter()
+            .filter_map(token)
+            .find(|c| lively(c) && apart(c, accent) && *c != second)
+            .unwrap_or(second);
+
         // Green, amber and red mean the same in every theme, so a theme's own
         // shade is used only when its hue says the right thing.
         let meaning = |from: f32, to: f32, scopes: &[&str], fallback: SynColor| {
@@ -1583,6 +1627,7 @@ impl UiPalette {
             ok: shown(ok),
             warn: shown(warn),
             err: shown(err),
+            code: shown(code),
             selection: syn_to_color(selection),
             search_match: syn_to_color(blend(bg, legible(accent, bg), 0.28)),
             ink: syn_to_color(bg),

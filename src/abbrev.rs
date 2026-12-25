@@ -69,6 +69,13 @@ impl Table {
         fits.next().is_some_and(|(a, _)| a == abbrev) && fits.next().is_none()
     }
 
+    /// The symbol of an abbreviation given in full.
+    pub fn symbol(&self, abbrev: &str) -> Option<&str> {
+        let (_, symbol) = self.entries.iter().find(|(a, _)| a == abbrev)?;
+
+        (!symbol.contains(CURSOR)).then_some(symbol)
+    }
+
     /// What `\abbrev` turns into: the symbol of the shortest abbreviation that
     /// starts with it, or else its longest prefix that has one, with the rest
     /// kept as typed (`\alp7` gives `α7`).
@@ -348,12 +355,6 @@ mod tests {
         assert_eq!(table.symbol("forall"), Some("∀"));
 
         assert_eq!(table.symbol("\\"), Some("\\"), "the escaped backslash key parses");
-    }
-
-    impl Table {
-        fn symbol(&self, abbrev: &str) -> Option<&str> {
-            self.entries.iter().find(|(a, _)| a == abbrev).map(|(_, s)| s.as_str())
-        }
     }
 
     /// The replacement rules of vscode-lean4's AbbreviationProvider.

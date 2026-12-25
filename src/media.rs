@@ -374,42 +374,33 @@ impl ImageDoc {
     pub fn kitty_sequence(&self, cols: u16, rows: u16) -> Vec<u8> {
         let (c, r) = fit_cells(self.width, self.height, cols, rows);
 
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&self.png);
-
-        let bytes = b64.as_bytes();
-
-        let total = bytes.len();
-
-        let mut out = Vec::with_capacity(total + 256);
-
-        let mut i = 0;
-
-        while i < total {
-            let end = (i + KITTY_CHUNK).min(total);
-
-            let more = u8::from(end < total);
-
-            out.extend_from_slice(b"\x1b_G");
-
-            if i == 0 {
-                let header = format!("a=T,f=100,c={c},r={r},C=1,q=2,m={more};");
-
-                out.extend_from_slice(header.as_bytes());
-            } else {
-                let header = format!("m={more};");
-
-                out.extend_from_slice(header.as_bytes());
-            }
-
-            out.extend_from_slice(&bytes[i..end]);
-
-            out.extend_from_slice(b"\x1b\\");
-
-            i = end;
-        }
-
-        out
+        transmit(&format!("a=T,f=100,c={c},r={r},C=1,q=2"), &self.png)
     }
+}
+
+/// kitty escapes carrying `data`, cut into chunks, with `keys` on the first.
+pub fn transmit(keys: &str, data: &[u8]) -> Vec<u8> {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(data);
+
+    let mut chunks = encoded.as_bytes().chunks(KITTY_CHUNK).peekable();
+
+    let mut out = Vec::with_capacity(encoded.len() + 256);
+
+    let mut keys = format!("{keys},");
+
+    while let Some(chunk) = chunks.next() {
+        let more = u8::from(chunks.peek().is_some());
+
+        out.extend_from_slice(format!("\x1b_G{keys}m={more};").as_bytes());
+
+        out.extend_from_slice(chunk);
+
+        out.extend_from_slice(b"\x1b\\");
+
+        keys.clear();
+    }
+
+    out
 }
 
 /// Fit `w`×`h` pixels into at most `cols`×`rows` cells, assuming a cell is about

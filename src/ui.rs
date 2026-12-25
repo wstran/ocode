@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 
 use crate::abbrev;
-use crate::app::{App, Focus};
+use crate::app::{destination, App, Destination, Focus};
 use crate::buffer::{self, Buffer};
 use crate::highlight::{mix, UiPalette};
 use crate::complete;
@@ -15,10 +15,15 @@ use crate::icons;
 use crate::lean::{Diagnostic, Severity};
 use crate::measure::{self, clip};
 use crate::media::{self, Media};
+use crate::reader::View;
 use crate::tree::Node;
 use crate::welcome;
 
 const TREE_WIDTH: u16 = 32;
+
+/// The widest a formatted document is set: longer lines are hard to follow
+/// from one to the next.
+const PAGE_WIDTH: u16 = 96;
 
 /// A run of status-bar text with its own style. The bar is assembled from a
 /// list of these so each part (mode badge, path, warning) is colored on its own.
@@ -767,7 +772,95 @@ fn tree_row(node: &Node, width: usize, look: RowLook, pal: UiPalette) -> Line<'s
     ])
 }
 
+/// A Markdown file as a page: a column of text no wider than reads well, in
+/// the middle of the pane.
+fn render_reader(frame: &mut Frame, app: &mut App, area: Rect, pal: UiPalette) {
+    app.editor_area = None;
+
+    app.caret_cell = None;
+
+    let query = app.search.as_ref().map(|s| s.query.clone()).unwrap_or_default();
+
+    let Some(buf) = app.buffer.as_ref() else {
+        return;
+    };
+
+    let width = area.width.saturating_sub(4).min(PAGE_WIDTH);
+
+    if width == 0 || area.height < 2 {
+        return;
+    }
+
+    let page = Rect { x: area.x + (area.width - width) / 2, y: area.y + 1, width, height: area.height - 1 };
+
+    let highlighter = &app.highlighter;
+
+    let view = View {
+        width: width as usize,
+        height: page.height as usize,
+        theme: highlighter.current_theme(),
+        pictures: app.pictures.generation,
+    };
+
+    let locate = |target: &str| match destination(target, &buf.path, &app.tree.root) {
+        Destination::File(path, _) => Some(path),
+
+        _ => None,
+    };
+
+    app.reader.lay_out(&buf.rope, view, pal, &mut app.pictures, locate);
+
+    app.reader.paint(|code, tag| highlighter.highlight_tagged(code, tag));
+
+    app.reader_area = Some((area.x, page.y, area.width, page.height));
+
+    app.reader_left = page.x;
+
+    let selected = selected_style(app, pal);
+
+    let hits = app.reader.hits(&query);
+
+    let lines: Vec<Line> = app
+        .reader
+        .on_screen()
+        .map(|at| {
+            let row = &app.reader.rows()[at];
+
+            if row.picture.is_some_and(|picture| !app.pictures.ready(picture)) {
+                return Line::default();
+            }
+
+            let pointed = row.links.iter().find(|(_, link)| Some(*link) == app.reader.pointed).map(|(r, _)| (r.start, r.end));
+
+            let hits: Vec<(usize, usize)> = hits.iter().filter_map(|hit| app.reader.stretch_on(*hit, at)).collect();
+
+            // The colour of a picture's cells says which picture it is.
+            let selected = if row.picture.is_some() { Style { fg: None, ..selected } } else { selected };
+
+            let marks = Marks {
+                selection: app.reader.selected_on(at).or(pointed),
+                selected,
+                hits: &hits,
+                hit: hit_style(pal),
+                underlines: Vec::new(),
+                guides: Vec::new(),
+                guide: pal.guide,
+            };
+
+            Line::from(slice_spans(&row.spans, 0, usize::MAX, &marks))
+        })
+        .collect();
+
+    frame.render_widget(Paragraph::new(lines), page);
+}
+
 fn render_editor(frame: &mut Frame, app: &mut App, area: Rect, pal: UiPalette) {
+    app.reader_area = None;
+
+    if app.reading_here() {
+        return render_reader(frame, app, area, pal);
+    }
+
     if app.media.is_some() {
         app.editor_area = None;
 
@@ -1259,8 +1352,12 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect, pal: UiPalette) {
             vec![(format!("Ln {}, Col {} ", buf.cursor_line + 1, buf.cursor_col + 1), warn)],
         )
     } else if let Some(buf) = &app.buffer {
+        let reading = app.reading_here();
+
         let mode = match app.focus {
             Focus::Tree => "TREE",
+
+            Focus::Editor if reading => "VIEW",
 
             Focus::Editor if buf.read_only => "READ",
 
@@ -1277,9 +1374,21 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect, pal: UiPalette) {
 
         if !app.status.is_empty() {
             left.push((format!("  {}", app.status), flash_style(app.status_ok, pal)));
+        } else if let Some(target) = app.reader.pointed_at().filter(|_| reading) {
+            left.push(("  Enter opens ".to_string(), dim));
+
+            left.push((clip(target, 60), Style::default().fg(pal.accent)));
+        } else if buf.is_markdown() {
+            left.push((if reading { "  Ctrl+P: edit" } else { "  Ctrl+P: formatted" }.to_string(), dim));
         }
 
         let mut right = Vec::new();
+
+        if reading {
+            right.push((format!("{}% ", app.reader.progress()), dim));
+
+            return render_bar(frame, area, left, right);
+        }
 
         // In a Lean file: what an abbreviation being typed will become, or how
         // to type the symbol at the cursor.
@@ -1677,7 +1786,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::style::{Color, Modifier};
@@ -2316,9 +2425,15 @@ mod tests {
         app.on_key(KeyEvent::new(code, modifiers));
     }
 
+    fn mouse(app: &mut App, kind: MouseEventKind, column: u16, row: u16) {
+        app.on_mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE });
+    }
+
+    const LEFT: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
+
     /// A folder of files with one of them open, and no picker in the way.
     fn open_in(name: &str, files: &[(&str, &str)]) -> (PathBuf, App) {
-        let dir = std::env::temp_dir().join(format!("ocode_look_{name}"));
+        let dir = std::env::temp_dir().join(format!("ocode_page_{name}"));
 
         let _ = fs::remove_dir_all(&dir);
 
@@ -2333,6 +2448,439 @@ mod tests {
         app.picker = None;
 
         (dir, app)
+    }
+
+    /// Where a piece of text is on the screen, in cells.
+    fn find_on_screen(app: &mut App, w: u16, h: u16, piece: &str) -> (u16, u16) {
+        let screen = render_to_string(app, w, h);
+
+        // The backend prints each row between quotes.
+        let rows = screen.lines().map(|l| l.trim_start().trim_start_matches('"'));
+
+        rows.enumerate()
+            .find_map(|(y, row)| row.find(piece).map(|at| (row[..at].chars().count() as u16, y as u16)))
+            .unwrap_or_else(|| panic!("{piece:?} is on screen:\n{screen}"))
+    }
+
+    #[test]
+    fn markdown_opens_formatted_and_ctrl_p_goes_to_the_source_and_back() {
+        let (dir, mut app) = open_in("toggle", &[("a.md", "# Title\n\nSome **bold** text.\n")]);
+
+        let page = render_to_string(&mut app, 80, 10);
+
+        assert!(page.contains("Some bold text.") && !page.contains("# Title"), "{page}");
+
+        assert!(page.contains(" VIEW ") && page.contains("Ctrl+P: edit"), "{page}");
+
+        assert!(app.editor_area.is_none(), "no click can land in a hidden editor");
+
+        press(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+
+        let source = render_to_string(&mut app, 80, 10);
+
+        assert!(source.contains("# Title") && source.contains("Some **bold** text."), "{source}");
+
+        assert!(source.contains(" EDIT ") && app.reader_area.is_none(), "{source}");
+
+        press(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+
+        assert!(render_to_string(&mut app, 80, 10).contains("Some bold text."));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_markdown_with_something_in_it_is_shown_formatted() {
+        let (dir, mut app) = open_in("which", &[("a.rs", "fn main() {}\n"), ("empty.md", "")]);
+
+        assert!(render_to_string(&mut app, 80, 10).contains(" EDIT "));
+
+        press(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+
+        assert!(render_to_string(&mut app, 80, 10).contains("Only Markdown"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_new_markdown_file_is_written_until_it_is_asked_for_as_a_page() {
+        let (dir, mut app) = open_in("new", &[("new.md", ""), ("other.md", "Something *else*\n")]);
+
+        for c in "a *b*".chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+
+        assert_eq!(app.buffer.as_ref().unwrap().rope.to_string(), "a *b*");
+
+        assert!(render_to_string(&mut app, 80, 10).contains(" EDIT "));
+
+        press(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+
+        assert!(render_to_string(&mut app, 80, 10).contains(" VIEW "));
+
+        press(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+
+        assert!(render_to_string(&mut app, 80, 10).contains("a *b*"));
+
+        let mut app = App::new(dir.join("new.md"), false).unwrap();
+
+        app.picker = None;
+
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+
+        press(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+
+        press(&mut app, KeyCode::Char('b'), KeyModifiers::CONTROL);
+
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+
+        assert!(render_to_string(&mut app, 80, 10).contains("Something else"), "the next one is a page again");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Two links side by side in a table, each wrapped, take turns down its rows.
+    #[test]
+    fn tab_goes_through_every_link_once() {
+        let table = "| x | y |\n|---|---|\n| [one link that is long](b.md) | [another that is long](c.md) |\n\n[last](d.md)\n";
+
+        let (dir, mut app) = open_in("tab", &[("a.md", table)]);
+
+        let screen = render_to_string(&mut app, 30, 14);
+
+        assert!(!screen.contains("one link that is long"), "it has to be wrapped for this:\n{screen}");
+
+        let mut visited = Vec::new();
+
+        for _ in 0..4 {
+            press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+
+            visited.push(app.reader.pointed_at().unwrap().to_string());
+        }
+
+        assert_eq!(visited, ["b.md", "c.md", "d.md", "d.md"], "and stays at the last");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_picture_at_two_sizes_settles_and_keeps_its_colour_when_pointed_at() {
+        let (dir, mut app) = open_in("sizes", &[("a.md", "<a href=\"x\"><img src=\"p.png\" width=\"160\"></a>\n\n<img src=\"p.png\" width=\"240\">\n")]);
+
+        image::RgbImage::new(640, 320).save(dir.join("p.png")).unwrap();
+
+        app.pictures = crate::pictures::Pictures::new(true);
+
+        let mut terminal = Terminal::new(TestBackend::new(60, 24)).unwrap();
+
+        terminal.draw(|frame| super::render(frame, &mut app)).unwrap();
+
+        assert!(!app.pictures.send().is_empty());
+
+        terminal.draw(|frame| super::render(frame, &mut app)).unwrap();
+
+        assert!(app.pictures.send().is_empty(), "nothing is left to send");
+
+        let ids = |terminal: &Terminal<TestBackend>| -> Vec<Color> {
+            terminal.backend().buffer().content().iter().filter(|c| c.symbol().starts_with('\u{10eeee}')).map(|c| c.fg).collect()
+        };
+
+        let before = ids(&terminal);
+
+        assert!(before.iter().collect::<std::collections::HashSet<_>>().len() == 2, "{before:?}");
+
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+
+        press(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+
+        terminal.draw(|frame| super::render(frame, &mut app)).unwrap();
+
+        assert_eq!(ids(&terminal), before, "the colour is what names the picture");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn nothing_edits_the_text_while_it_is_read() {
+        let text = "# Title\n\nword\n";
+
+        let (dir, mut app) = open_in("safe", &[("a.md", text)]);
+
+        let _ = render_to_string(&mut app, 80, 10);
+
+        for code in [KeyCode::Char('e'), KeyCode::Char(' '), KeyCode::Enter, KeyCode::Backspace, KeyCode::Delete, KeyCode::Tab, KeyCode::BackTab] {
+            press(&mut app, code, KeyModifiers::NONE);
+        }
+
+        for c in ['x', 'v', 'k', 'z', 'y', '/', '7', 't', 'd'] {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::CONTROL);
+        }
+
+        for c in ['d', 'b', 'f'] {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::ALT);
+        }
+
+        let buf = app.buffer.as_ref().unwrap();
+
+        assert_eq!(buf.rope.to_string(), text);
+
+        assert!(!buf.modified && app.reading_here());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn long_page() -> String {
+        (1..=120).map(|i| format!("## Part {i}\n\nText of part {i}, long enough to be wrapped when the page is narrow.\n\n")).collect()
+    }
+
+    #[test]
+    fn switching_keeps_the_place_both_ways() {
+        let (dir, mut app) = open_in("place", &[("a.md", &long_page())]);
+
+        let _ = render_to_string(&mut app, 60, 20);
+
+        for _ in 0..6 {
+            press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+
+            let _ = render_to_string(&mut app, 60, 20);
+        }
+
+        let page = render_to_string(&mut app, 60, 20);
+
+        let top = app.reader.top_line();
+
+        assert!(top > 40, "the page was scrolled: {top}");
+
+        press(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+
+        let source = render_to_string(&mut app, 60, 20);
+
+        let shown_part = |screen: &str| {
+            let at = screen.find("Part ").expect("a heading on screen") + 5;
+
+            screen[at..].chars().take_while(char::is_ascii_digit).collect::<String>()
+        };
+
+        assert_eq!(shown_part(&page), shown_part(&source), "editing starts at what was being read");
+
+        press(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+
+        assert_eq!(shown_part(&render_to_string(&mut app, 60, 20)), shown_part(&page), "and reading goes on from there");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_look_at_the_page_leaves_the_caret_alone() {
+        let (dir, mut app) = open_in("caret", &[("a.md", &long_page())]);
+
+        press(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+
+        app.buffer.as_mut().unwrap().move_to_pos(202, 7);
+
+        let _ = render_to_string(&mut app, 60, 20);
+
+        press(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+
+        let page = render_to_string(&mut app, 60, 20);
+
+        assert!(page.contains("Text of part 51"), "the page opens where the caret is:\n{page}");
+
+        press(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+
+        let buf = app.buffer.as_ref().unwrap();
+
+        assert_eq!((buf.cursor_line, buf.cursor_col), (202, 7));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn keys_move_through_the_page() {
+        let (dir, mut app) = open_in("move", &[("a.md", &long_page())]);
+
+        let nav = if cfg!(target_os = "macos") { KeyModifiers::ALT } else { KeyModifiers::CONTROL };
+
+        let _ = render_to_string(&mut app, 80, 20);
+
+        let mut line_after = |code, modifiers| {
+            press(&mut app, code, modifiers);
+
+            let _ = render_to_string(&mut app, 80, 20);
+
+            app.reader.top_line()
+        };
+
+        assert_eq!(line_after(KeyCode::Down, nav), 4, "to the second heading");
+
+        assert_eq!(line_after(KeyCode::Down, nav), 8);
+
+        assert_eq!(line_after(KeyCode::Up, nav), 4);
+
+        assert!(line_after(KeyCode::Char(' '), KeyModifiers::NONE) > 12, "space turns the page");
+
+        let end = line_after(KeyCode::End, KeyModifiers::NONE);
+
+        assert!(end > 450, "the end is in sight: {end}");
+
+        assert_eq!(line_after(KeyCode::Down, KeyModifiers::NONE), end, "and nothing lies past it");
+
+        assert_eq!(line_after(KeyCode::Home, KeyModifiers::NONE), 0);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sweeping_the_page_copies_the_text_without_what_is_drawn_around_it() {
+        let text = "> A quote that is long enough to be wrapped over two rows of this page.\n\n- item\n\n```\nlet x = 1;\n```\n";
+
+        let (dir, mut app) = open_in("copy", &[("a.md", text)]);
+
+        let from = find_on_screen(&mut app, 50, 20, "A quote");
+
+        let to = find_on_screen(&mut app, 50, 20, "x = 1;");
+
+        mouse(&mut app, LEFT, from.0, from.1);
+
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), to.0 + 5, to.1);
+
+        assert_eq!(
+            app.reader.selected_text().unwrap(),
+            "A quote that is long enough to be wrapped over two rows of this page.\n\nitem\n\nlet x = 1",
+        );
+
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+
+        assert!(app.reader.selected_text().is_none() && app.buffer.is_some(), "Esc lets go of the selection first");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_double_click_takes_the_word_and_a_triple_click_the_paragraph() {
+        let text = "one two three four five six seven eight nine ten eleven twelve\n";
+
+        let (dir, mut app) = open_in("clicks", &[("a.md", text)]);
+
+        let at = find_on_screen(&mut app, 40, 10, "three");
+
+        mouse(&mut app, LEFT, at.0 + 1, at.1);
+
+        mouse(&mut app, LEFT, at.0 + 1, at.1);
+
+        assert_eq!(app.reader.selected_text().as_deref(), Some("three"));
+
+        mouse(&mut app, LEFT, at.0 + 1, at.1);
+
+        assert_eq!(app.reader.selected_text().as_deref(), Some(text.trim_end()));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn find_reaches_across_a_wrapped_line_and_starts_over_at_the_end() {
+        let (dir, mut app) = open_in("find", &[("a.md", "alpha beta gamma delta\n\n**needle** one\n\nneedle two\n")]);
+
+        // Narrow, so that "gamma delta" is broken over two rows.
+        let _ = render_to_string(&mut app, 24, 12);
+
+        press(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+
+        for c in "gamma delta".chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+
+        assert_eq!(app.reader.selected_text().as_deref(), Some("gamma delta"));
+
+        for _ in 0.."gamma delta".len() {
+            press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        }
+
+        for c in "needle".chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+
+        let mut rows = Vec::new();
+
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+
+            rows.push(app.reader.selection().unwrap().0.0);
+        }
+
+        assert!(rows[0] < rows[1] && rows[2] == rows[0], "first, second, first again: {rows:?}");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_link_says_where_it_leads_then_goes_there_and_ctrl_o_comes_back() {
+        let (dir, mut app) = open_in(
+            "links",
+            &[("a.md", "Read [the other](b.md#second-part) or [the code](c.rs#L3).\n"), ("b.md", &long_b()), ("c.rs", "fn a() {}\n\nfn c() {}\n")],
+        );
+
+        let at = find_on_screen(&mut app, 80, 12, "the other");
+
+        mouse(&mut app, LEFT, at.0, at.1);
+
+        assert!(render_to_string(&mut app, 80, 12).contains("Enter opens b.md#second-part"), "the first click only shows it");
+
+        mouse(&mut app, LEFT, at.0, at.1);
+
+        let other = render_to_string(&mut app, 80, 12);
+
+        assert!(other.contains("Second part") && !other.contains("First part"), "opened at its heading:\n{other}");
+
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+
+        assert!(render_to_string(&mut app, 80, 12).contains("Read the other"));
+
+        // The same with the keyboard, to a line of code.
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+
+        let _ = render_to_string(&mut app, 80, 12);
+
+        let buf = app.buffer.as_ref().unwrap();
+
+        assert_eq!((buf.file_name().as_str(), buf.cursor_line), ("c.rs", 2));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn long_b() -> String {
+        format!("# First part\n\n{}\n# Second part\n\n{}", "filler\n\n".repeat(30), "more\n\n".repeat(30))
+    }
+
+    #[test]
+    fn unsaved_changes_are_not_lost_to_a_link() {
+        let (dir, mut app) = open_in("unsaved", &[("a.md", "[b](b.md)\n"), ("b.md", "other\n")]);
+
+        press(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+
+        press(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+
+        let _ = render_to_string(&mut app, 80, 10);
+
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+
+        assert_eq!(app.buffer.as_ref().unwrap().rope.to_string(), "x[b](b.md)\n");
+
+        assert!(render_to_string(&mut app, 80, 10).contains("Save first"));
+
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2361,7 +2909,7 @@ mod tests {
     fn the_status_bar_gives_up_the_folder_before_the_name() {
         let (dir, mut app) = open_in("bar", &[("a_file_name.rs", "x\n")]);
 
-        let whole = format!("ocode_look_bar{}a_file_name.rs", std::path::MAIN_SEPARATOR);
+        let whole = format!("ocode_page_bar{}a_file_name.rs", std::path::MAIN_SEPARATOR);
 
         assert!(render_to_string(&mut app, 80, 5).contains(&whole));
 

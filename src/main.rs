@@ -8,10 +8,14 @@ mod highlight;
 mod icons;
 mod lean;
 mod lsp;
+mod markdown;
 mod measure;
 mod media;
 mod meta;
+mod pictures;
+mod reader;
 mod shot;
+mod tex;
 mod tree;
 mod ui;
 mod welcome;
@@ -27,7 +31,7 @@ use crossterm::cursor::MoveTo;
 use crossterm::event::{self, Event, KeyEventKind, MouseEventKind};
 use crossterm::{execute, queue};
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode, window_size, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
@@ -97,6 +101,10 @@ fn run(terminal: &mut Tui, app: &mut App) -> Result<()> {
     loop {
         app.service_lean();
 
+        if let Ok(size) = window_size() {
+            app.pictures.measure_cell((size.width, size.height), (size.columns, size.rows));
+        }
+
         terminal.draw(|frame| ui::render(frame, app))?;
 
         if app.should_quit {
@@ -104,14 +112,22 @@ fn run(terminal: &mut Tui, app: &mut App) -> Result<()> {
                 clear_image()?;
             }
 
+            app.pictures.forget();
+
+            send_pictures(app)?;
+
             return Ok(());
         }
 
         sync_image(app, &mut shown)?;
 
+        // Once the terminal has been given pictures the page is drawn again at
+        // once, though never before input that is waiting.
+        let wake = if send_pictures(app)? { Some(Duration::ZERO) } else { app.wake_after() };
+
         // Block on input, but wake periodically while a file is open (to watch
         // for external changes) or while a flash message is fading.
-        match app.wake_after() {
+        match wake {
             Some(timeout) => {
                 if event::poll(timeout)? {
                     drain_input(app)?;
@@ -123,6 +139,22 @@ fn run(terminal: &mut Tui, app: &mut App) -> Result<()> {
             None => drain_input(app)?,
         }
     }
+}
+
+/// Give the terminal the pictures the page just drawn is waiting for. Returns
+/// whether there were any.
+fn send_pictures(app: &mut App) -> Result<bool> {
+    let before = app.pictures.generation;
+
+    let escapes = app.pictures.send();
+
+    let mut out = io::stdout();
+
+    out.write_all(&escapes)?;
+
+    out.flush()?;
+
+    Ok(!escapes.is_empty() || app.pictures.generation != before)
 }
 
 /// Paint or remove the kitty image to match what the renderer asked for. Only

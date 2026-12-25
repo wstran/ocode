@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -10,9 +11,11 @@ use crate::complete::{self, Popup};
 use crate::highlight::SyntaxHighlighter;
 use crate::lean;
 use crate::media::{self, Loaded, Media};
+use crate::pictures::{self, Pictures};
+use crate::reader::Reader;
 use crate::tree::FileTree;
 
-/// A place to come back to after following a definition.
+/// A place to come back to after following a definition or a link.
 struct Jump {
     path: PathBuf,
 
@@ -55,11 +58,11 @@ const MULTI_CLICK: Duration = Duration::from_millis(500);
 /// emits a burst of events per gesture, and a bigger step makes the list bolt.
 const TREE_SCROLL_STEP: isize = 1;
 
-/// How to install Lean, short enough for the status bar and to copy from it.
-pub const INSTALL_LEAN: &str = "brew install elan-init && elan default stable";
-
 /// How long the welcome screen's wordmark takes to form.
 const INTRO: Duration = Duration::from_millis(900);
+
+/// How to install Lean, short enough for the status bar and to copy from it.
+pub const INSTALL_LEAN: &str = "brew install elan-init && elan default stable";
 
 /// A dependency's or a toolchain's Lean source is read, never edited, however
 /// it was reached: from the command line, the tree or a definition.
@@ -67,6 +70,122 @@ fn mark_dependency(buf: &mut Buffer) {
     if buf.is_lean() && lean::in_dependency(&buf.path) {
         buf.read_only = true;
     }
+}
+
+/// Where a link in a document leads.
+#[derive(Debug, PartialEq)]
+pub enum Destination {
+    Web(String),
+
+    /// A heading of the same document.
+    Heading(String),
+
+    /// A file, and the part of it named after the `#`.
+    File(PathBuf, Option<String>),
+
+    /// Nowhere ocode goes, and why.
+    Nowhere(String),
+}
+
+/// Work out where `target`, written in the document `from`, leads. Paths go by
+/// the document's folder; one starting with `/` by `root`, the way GitHub reads
+/// it. Of web addresses only the schemes documents link with are let through.
+pub fn destination(target: &str, from: &Path, root: &Path) -> Destination {
+    let target = target.trim();
+
+    if let Some(slug) = target.strip_prefix('#') {
+        return Destination::Heading(percent_decode(slug).to_lowercase());
+    }
+
+    if target.starts_with("//") {
+        return Destination::Web(format!("https:{target}"));
+    }
+
+    let scheme = target.split(['/', '?', '#']).next().and_then(|head| head.split_once(':')).map(|(scheme, _)| scheme);
+
+    match scheme.map(str::to_lowercase).as_deref() {
+        Some("http" | "https" | "mailto") => return Destination::Web(target.to_string()),
+
+        Some(other) => return Destination::Nowhere(format!("ocode does not open {other}: links")),
+
+        None => {}
+    }
+
+    let (path, part) = match target.split_once('#') {
+        Some((path, part)) => (path, Some(percent_decode(part).to_lowercase())),
+
+        None => (target, None),
+    };
+
+    let path = percent_decode(path.split('?').next().unwrap_or_default());
+
+    if path.is_empty() {
+        return Destination::Nowhere("The link is empty".to_string());
+    }
+
+    // On Windows `\\server\share` is a file like any other, and to look whether
+    // it is there would already call that server and sign in to it.
+    if path.starts_with(['/', '\\']) && path[1..].starts_with(['/', '\\']) {
+        return Destination::Nowhere("ocode does not open files on other machines".to_string());
+    }
+
+    let found = match path.strip_prefix('/') {
+        Some(inside) if root.join(inside).exists() => root.join(inside),
+
+        _ => buffer::parent_dir(from).join(&path),
+    };
+
+    // A folder shows its README, the way it does on GitHub.
+    let found = if found.is_dir() { found.join("README.md") } else { found };
+
+    if found.is_file() {
+        Destination::File(found, part)
+    } else {
+        Destination::Nowhere(format!("No such file: {path}"))
+    }
+}
+
+fn percent_decode(text: &str) -> String {
+    let mut out = Vec::with_capacity(text.len());
+
+    let bytes = text.as_bytes();
+
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let pair = bytes.get(i + 1..i + 3).filter(|_| bytes[i] == b'%');
+
+        let byte = pair.and_then(|p| std::str::from_utf8(p).ok()).and_then(|p| u8::from_str_radix(p, 16).ok());
+
+        out.push(byte.unwrap_or(bytes[i]));
+
+        i += if byte.is_some() { 3 } else { 1 };
+    }
+
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Hand a web address to the system's own opener. No shell sees it, and
+/// [`destination`] has made sure it is a web address.
+fn open_outside(url: &str) -> std::io::Result<()> {
+    let mut command = if cfg!(target_os = "macos") {
+        Command::new("open")
+    } else if cfg!(windows) {
+        let mut command = Command::new("rundll32");
+
+        command.arg("url.dll,FileProtocolHandler");
+
+        command
+    } else {
+        Command::new("xdg-open")
+    };
+
+    let mut child = command.arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+
+    // Waited for out of the way, so it does not linger as a zombie.
+    std::thread::spawn(move || child.wait());
+
+    Ok(())
 }
 
 fn in_area(area: Option<(u16, u16, u16, u16)>, (col, row): (u16, u16)) -> bool {
@@ -103,6 +222,25 @@ pub struct App {
     /// Rows the inspector can show at once, recorded each render so paging and
     /// clamping know the step.
     pub media_rows: usize,
+
+    /// Whether Markdown is shown formatted. Ctrl+P flips it, and the next
+    /// Markdown file opens the way the last one was left.
+    pub reading: bool,
+
+    /// Whether the open file was empty when a key came for it. It is being
+    /// written then, and turns into a page when Ctrl+P says so, not under the
+    /// second letter.
+    writing: bool,
+
+    pub reader: Reader,
+
+    pub pictures: Pictures,
+
+    /// Where the formatted page was last drawn, and the column its text starts
+    /// in, to map the mouse to it.
+    pub reader_area: Option<(u16, u16, u16, u16)>,
+
+    pub reader_left: u16,
 
     /// When the welcome screen's wordmark started to form; `None` once it has.
     intro: Option<Instant>,
@@ -282,6 +420,12 @@ impl App {
             media_scroll: 0,
             media_info: false,
             media_rows: 1,
+            reading: crate::config::setting("markdown").as_deref() != Some("source"),
+            writing: false,
+            reader: Reader::default(),
+            pictures: Pictures::new(pictures::wanted()),
+            reader_area: None,
+            reader_left: 0,
             intro: None,
             icons: crate::icons::wanted(),
             tree: FileTree::new(tree_root),
@@ -350,6 +494,8 @@ impl App {
 
         self.settle_abbreviation(&key);
 
+        self.writing |= self.buffer.as_ref().is_some_and(|b| b.rope.len_chars() == 0);
+
         let is_quit_key = ctrl && key.code == KeyCode::Char('q');
 
         if !is_quit_key {
@@ -372,6 +518,14 @@ impl App {
 
         if key.code == KeyCode::F(12) {
             return self.ask_definition();
+        }
+
+        if ctrl && key.code == KeyCode::Char('p') {
+            return self.toggle_reading();
+        }
+
+        if self.reading_here() && self.focus == Focus::Editor && self.on_reader_key(&key) {
+            return;
         }
 
         if self.refuses_edit(&key) {
@@ -472,8 +626,118 @@ impl App {
         self.buffer.is_none() && self.media.is_none()
     }
 
+    /// Whether the open file is on screen as a formatted page. An empty one
+    /// never is: there is nothing to read, only to write.
+    pub fn reading_here(&self) -> bool {
+        self.reading && !self.writing && self.buffer.as_ref().is_some_and(|b| b.is_markdown() && b.rope.len_chars() > 0)
+    }
+
+    /// Ctrl+P: between the formatted page and its source, keeping the place.
+    fn toggle_reading(&mut self) {
+        let reading = self.reading_here();
+
+        let Some(buf) = self.buffer.as_mut().filter(|b| b.is_markdown()) else {
+            return self.set_error("Only Markdown has a formatted view".to_string());
+        };
+
+        if buf.rope.len_chars() == 0 {
+            return self.set_error("Nothing to show formatted yet".to_string());
+        }
+
+        if reading {
+            // Left where it was opened, the caret is still where it was too.
+            if let Some(line) = self.reader.place() {
+                buf.clear_selection();
+
+                buf.move_to_pos(line, 0);
+
+                buf.scroll_row = line;
+            }
+
+            self.reader.clear_selection();
+        } else {
+            self.reader.open_at_line(buf.cursor_line, buf.cursor_line.saturating_sub(buf.scroll_row));
+        }
+
+        self.reading = !reading;
+
+        self.writing = false;
+
+        self.focus = Focus::Editor;
+
+        self.clear_flash();
+    }
+
+    /// The keys of the formatted page: moving about in it, and a word on how
+    /// to edit for those that would. No plain letter starts editing: a paste
+    /// arrives as typed keys, and the rest of it would land in the file.
+    /// Returns whether the key was taken.
+    fn on_reader_key(&mut self, key: &KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+        let nav = if cfg!(target_os = "macos") { alt } else { ctrl };
+
+        match key.code {
+            KeyCode::Up if nav => self.reader.next_heading(false),
+
+            KeyCode::Down if nav => self.reader.next_heading(true),
+
+            KeyCode::Up => self.reader.scroll_by(-1),
+
+            KeyCode::Down => self.reader.scroll_by(1),
+
+            KeyCode::PageUp => self.reader.turn_page(false),
+
+            KeyCode::PageDown => self.reader.turn_page(true),
+
+            KeyCode::Home => self.reader.go_to_start(),
+
+            KeyCode::End => self.reader.go_to_end(),
+
+            KeyCode::Left | KeyCode::Right => {}
+
+            KeyCode::Tab => self.reader.next_link(true),
+
+            KeyCode::BackTab => self.reader.next_link(false),
+
+            KeyCode::Enter if self.reader.pointed_at().is_some() => {
+                let target = self.reader.pointed_at().map(str::to_string);
+
+                self.follow_link(&target.unwrap_or_default());
+
+                return true;
+            }
+
+            KeyCode::Char(' ') if !ctrl && !alt => self.reader.turn_page(true),
+
+            // Commands that do not touch the text go on to do what they do.
+            KeyCode::Char(c) if ctrl && !matches!(c, 'v' | 'x' | 'k' | 'K' | 'z' | 'Z' | 'y' | '/' | '7') => return false,
+
+            // Option with an arrow, the way some terminals send it.
+            KeyCode::Char(_) if alt => {}
+
+            KeyCode::Char(_) | KeyCode::Enter | KeyCode::Backspace | KeyCode::Delete => {
+                self.set_error("This is the formatted view: Ctrl+P to edit".to_string());
+
+                return true;
+            }
+
+            _ => return false,
+        }
+
+        self.clear_flash();
+
+        true
+    }
+
     fn handle_escape(&mut self) {
         if self.choice.take().is_some() {
+            return;
+        }
+
+        if self.reading_here() && (self.reader.clear_selection() || self.reader.pointed.take().is_some()) {
             return;
         }
 
@@ -627,6 +891,8 @@ impl App {
             self.on_tree_mouse(ev);
         } else if in_area(self.editor_area, at) {
             self.on_editor_mouse(ev);
+        } else if in_area(self.reader_area, at) {
+            self.on_reader_mouse(ev);
         } else if in_area(self.infoview_area, at) {
             match ev.kind {
                 MouseEventKind::ScrollUp => self.scroll_infoview(-EDITOR_SCROLL_STEP),
@@ -702,6 +968,148 @@ impl App {
         self.tree_scroll_free = true;
     }
 
+    /// Count presses on the same cell in quick succession: twice takes the
+    /// word, three times the line, a fourth starts over.
+    fn count_presses(&mut self, ev: &MouseEvent, extend: bool) -> u8 {
+        let cell = (ev.column, ev.row);
+
+        let presses = match self.last_click {
+            Some((at, last, n)) if !extend && last == cell && at.elapsed() <= MULTI_CLICK => n % 3 + 1,
+
+            _ => 1,
+        };
+
+        self.last_click = Some((Instant::now(), cell, presses));
+
+        presses
+    }
+
+    fn on_reader_mouse(&mut self, ev: MouseEvent) {
+        let Some((_, y, _, _)) = self.reader_area else {
+            return;
+        };
+
+        let line = (ev.row - y) as usize;
+
+        let column = ev.column.saturating_sub(self.reader_left) as usize;
+
+        match ev.kind {
+            MouseEventKind::ScrollUp => self.reader.scroll_by(-EDITOR_SCROLL_STEP),
+
+            MouseEventKind::ScrollDown => self.reader.scroll_by(EDITOR_SCROLL_STEP),
+
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.focus = Focus::Editor;
+
+                self.clear_flash();
+
+                let extend = ev.modifiers.contains(KeyModifiers::SHIFT);
+
+                let presses = self.count_presses(&ev, extend);
+
+                let Some(spot) = self.reader.spot(line, column) else {
+                    return;
+                };
+
+                if extend {
+                    return self.reader.sweep(spot);
+                }
+
+                // Like a file in the tree: the first click shows where a link
+                // leads, in the status bar, and the second goes there.
+                let link = self.reader.link_at(line, column);
+
+                let again = link.is_some() && link == self.reader.pointed;
+
+                if let Some(target) = self.reader.pointed_at().filter(|_| again).map(str::to_string) {
+                    return self.follow_link(&target);
+                }
+
+                self.reader.pointed = link;
+
+                match presses {
+                    2 => self.reader.select_word(spot),
+
+                    3 => self.reader.select_line(spot),
+
+                    _ => self.reader.press(spot),
+                }
+            }
+
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(spot) = self.reader.spot(line, column) {
+                    self.reader.sweep(spot);
+                }
+            }
+
+            _ => {}
+        }
+    }
+
+    /// Go where a link in the document leads: a heading, another file, or the
+    /// browser. The place left is remembered for Ctrl+O.
+    fn follow_link(&mut self, target: &str) {
+        self.reader.pointed = None;
+
+        let Some(buf) = self.buffer.as_ref() else {
+            return;
+        };
+
+        let line = self.reader.top_line().min(buf.last_line());
+
+        let here = Jump { path: buf.path.clone(), at: buf.rope.line_to_char(line), read_only: buf.read_only };
+
+        match destination(target, &buf.path, &self.tree.root) {
+            Destination::Web(url) => match open_outside(&url) {
+                Ok(()) => self.flash(format!("Opened {url}")),
+
+                Err(e) => self.set_error(format!("Could not open the browser: {e}")),
+            },
+
+            Destination::Heading(slug) => {
+                if self.reader.go_to_heading(&slug) {
+                    self.jumps.push(here);
+                } else {
+                    self.set_error(format!("No heading called #{slug}"));
+                }
+            }
+
+            Destination::File(path, part) => {
+                if buf.modified {
+                    return self.set_error("Save first (Ctrl+S): the link opens another file".to_string());
+                }
+
+                self.open_file(path.clone(), self.tree_visible);
+
+                // Opening failed and said why.
+                if self.open_path() != Some(path.as_path()) {
+                    return;
+                }
+
+                self.jumps.push(here);
+
+                let Some(part) = part else {
+                    return;
+                };
+
+                // GitHub's `#L42` is a line of code; anything else a heading.
+                let line = part.strip_prefix('l').and_then(|n| n.split('-').next()).and_then(|n| n.parse::<usize>().ok());
+
+                match (line, self.buffer.as_mut()) {
+                    (Some(line), Some(buf)) => {
+                        buf.move_to_pos(line.saturating_sub(1), 0);
+
+                        self.reader.open_at_line(buf.cursor_line, 0);
+                    }
+
+                    _ => self.reader.open_at_heading(&part),
+                }
+            }
+
+            Destination::Nowhere(why) => self.set_error(why),
+        }
+    }
+
     /// The file on screen, text or not.
     pub fn open_path(&self) -> Option<&Path> {
         match (&self.buffer, &self.media) {
@@ -742,18 +1150,7 @@ impl App {
                 // existing anchor) to the click; a plain click collapses it.
                 let extend = ev.modifiers.contains(KeyModifiers::SHIFT);
 
-                let cell = (ev.column, ev.row);
-
-                // Presses on the same cell in quick succession count up:
-                // twice takes the name, three times the line, a fourth
-                // starts over.
-                let presses = match self.last_click {
-                    Some((at, last, n)) if !extend && last == cell && at.elapsed() <= MULTI_CLICK => n % 3 + 1,
-
-                    _ => 1,
-                };
-
-                self.last_click = Some((Instant::now(), cell, presses));
+                let presses = self.count_presses(&ev, extend);
 
                 self.place_caret(ev.column, ev.row, extend);
 
@@ -1056,6 +1453,8 @@ impl App {
     /// otherwise text that no longer matches would keep the current-match
     /// highlight until the next Enter.
     fn drop_current_match(&mut self) {
+        self.reader.clear_selection();
+
         if let Some(buf) = self.buffer.as_mut() {
             buf.clear_selection();
         }
@@ -1149,6 +1548,12 @@ impl App {
         self.media_scroll = 0;
 
         self.media_info = false;
+
+        self.reader = Reader::default();
+
+        self.writing = false;
+
+        self.pictures.forget();
 
         self.focus = Focus::Editor;
 
@@ -1759,31 +2164,26 @@ impl App {
         self.open_at(place.path.clone(), library, |text| lean::char_at(text, &place));
     }
 
-    /// Ctrl+O: back to where the last definition was followed from.
+    /// Ctrl+O: back to where the last definition or link was followed from.
     fn jump_back(&mut self) {
         let Some(back) = self.jumps.last() else {
             return self.set_error("Nowhere to go back to".to_string());
         };
 
-        let Some(buf) = self.buffer.as_ref() else {
-            return;
-        };
+        if let Some(buf) = self.buffer.as_mut().filter(|b| b.path == back.path) {
+            buf.clear_selection();
 
-        if buf.path == back.path {
-            let at = back.at;
+            buf.move_to_char(back.at);
+
+            self.reader.open_at_line(buf.cursor_line, 0);
 
             self.jumps.pop();
-
-            if let Some(buf) = self.buffer.as_mut() {
-                buf.clear_selection();
-
-                buf.move_to_char(at);
-            }
 
             return;
         }
 
-        if buf.modified {
+        // A link may have led to a picture, which has nothing to lose.
+        if self.buffer.as_ref().is_some_and(|b| b.modified) {
             return self.set_error("Save first (Ctrl+S): going back opens another file".to_string());
         }
 
@@ -1811,6 +2211,8 @@ impl App {
         let at = at(&buf.rope);
 
         buf.move_to_char(at);
+
+        self.reader.open_at_line(buf.cursor_line, 0);
     }
 
     /// Show or hide the goals panel beside a Lean file.
@@ -1860,8 +2262,13 @@ impl App {
         self.intro.map_or(1.0, |start| (start.elapsed().as_secs_f32() / INTRO.as_secs_f32()).min(1.0))
     }
 
+    /// What is selected, on the formatted page or in the text.
+    fn selected_text(&self) -> Option<String> {
+        if self.reading_here() { self.reader.selected_text() } else { self.buffer.as_ref()?.selected_text() }
+    }
+
     fn copy(&mut self) {
-        let Some(text) = self.buffer.as_ref().and_then(|b| b.selected_text()) else {
+        let Some(text) = self.selected_text() else {
             self.set_error("Nothing selected".to_string());
 
             return;
@@ -1899,7 +2306,9 @@ impl App {
     }
 
     fn select_all(&mut self) {
-        if let Some(buf) = self.buffer.as_mut() {
+        if self.reading_here() {
+            self.reader.select_all();
+        } else if let Some(buf) = self.buffer.as_mut() {
             buf.select_all();
         }
     }
@@ -1979,15 +2388,15 @@ impl App {
     }
 
     fn open_search(&mut self) {
-        let Some(buf) = self.buffer.as_ref() else {
+        if self.buffer.is_none() {
             return;
-        };
+        }
 
         // Seed the query from the selection, the way an editor does. Only a
         // single-line selection: the query cannot contain a newline (Enter runs
         // the search), so a multi-line one could never match anything. The cap
         // keeps a stray Ctrl+A out of the status bar.
-        let seed = buf
+        let seed = self
             .selected_text()
             .filter(|t| !t.contains('\n') && t.chars().count() <= SEARCH_SEED_MAX)
             .unwrap_or_default();
@@ -2002,6 +2411,14 @@ impl App {
 
         if query.is_empty() {
             return;
+        }
+
+        if self.reading_here() {
+            return if self.reader.find_next(&query) {
+                self.flash(format!("Found '{query}'"));
+            } else {
+                self.set_error(format!("Not found: '{query}'"));
+            };
         }
 
         let Some(buf) = self.buffer.as_mut() else {
@@ -2083,6 +2500,47 @@ mod tests {
         app.editor_area = Some((0, 0, 80, 10));
 
         app.gutter_w = 4;
+    }
+
+    #[test]
+    fn links_lead_only_where_a_document_should() {
+        let dir = std::env::temp_dir().join("ocode_destination");
+
+        let _ = fs::remove_dir_all(&dir);
+
+        fs::create_dir_all(dir.join("docs/more")).unwrap();
+
+        for file in ["docs/a.md", "docs/b c.md", "docs/more/README.md", "top.md"] {
+            fs::write(dir.join(file), "x").unwrap();
+        }
+
+        let from = dir.join("docs/a.md");
+
+        let to = |target: &str| destination(target, &from, &dir);
+
+        let file = |path: &str, part: Option<&str>| Destination::File(dir.join("docs").join(path), part.map(str::to_string));
+
+        assert_eq!(to("https://a.example/x?y#z"), Destination::Web("https://a.example/x?y#z".to_string()));
+
+        assert_eq!(to("//a.example/x"), Destination::Web("https://a.example/x".to_string()));
+
+        assert_eq!(to("#C%C3%A0i-%C4%91%E1%BA%B7t"), Destination::Heading("cài-đặt".to_string()));
+
+        assert_eq!(to("b%20c.md#Part"), file("b c.md", Some("part")));
+
+        assert_eq!(to("more"), file("more/README.md", None), "a folder shows its README");
+
+        assert_eq!(to("/top.md"), Destination::File(dir.join("top.md"), None), "from the root of the project");
+
+        for refused in ["javascript:alert(1)", "file:///etc/passwd", "ssh://host", "x-apple.systempreferences:", "missing.md", "", "?q"] {
+            assert!(matches!(to(refused), Destination::Nowhere(_)), "{refused:?}: {:?}", to(refused));
+        }
+
+        for elsewhere in ["\\\\host\\share\\x.png", "%5C%5Chost%5Cshare%5Cx.png", "/%2Fhost/share/x.png", "/\\host\\share\\x.png", "\\\\?\\UNC\\host\\x"] {
+            assert_eq!(to(elsewhere), Destination::Nowhere("ocode does not open files on other machines".to_string()), "{elsewhere}");
+        }
+
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

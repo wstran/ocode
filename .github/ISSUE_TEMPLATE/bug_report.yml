@@ -1,0 +1,33 @@
+name: Something is wrong
+description: A crash, a wrong colour, a key that does nothing, a page that looks off
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: A screenshot says a lot when it is about how something looks.
+    validations:
+      required: true
+  - type: textarea
+    id: how
+    attributes:
+      label: How can it be made to happen again?
+      description: The keys you pressed, and the file if you can share it. A few lines that show the problem are enough.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: What `ocode --version` prints
+      placeholder: ocode 1.3.0
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System and terminal
+      placeholder: macOS 27, Ghostty 1.4
+    validations:
+      required: true

@@ -1,0 +1,16 @@
+name: Something is missing
+description: A feature, a language, a theme
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What would you like to do that ocode does not let you?
+      description: The situation you are in helps more than a design.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How could it work?
+      description: If you have an idea. How another editor does it is a good answer too.

@@ -1,39 +1,69 @@
 <h1 align="center">ocode</h1>
 
 <p align="center">
-  <b><code>ocode</code></b> · read and edit code in your terminal, fast.
+  Read and edit code, and read Markdown, in your terminal. Fast.
 </p>
 
 <p align="center">
-  <img src="docs/welcome.png" alt="the ocode welcome screen" width="720">
+  <a href="https://github.com/wstran/ocode/actions/workflows/ci.yml"><img src="https://github.com/wstran/ocode/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://github.com/wstran/ocode/releases/latest"><img src="https://img.shields.io/github/v/release/wstran/ocode?color=8af7da&label=release" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-c09bff" alt="MIT licence"></a>
+</p>
+
+<p align="center">
+  <img src="docs/demo.gif" alt="ocode opening a folder, reading its README formatted, and finding a word in the code" width="900">
 </p>
 
 Point it at a file or a folder and it opens instantly: syntax-highlighted code,
-a file tree, mouse and keyboard, a real system clipboard. The whole screen is
-your code. The only chrome is one status line at the bottom, and even that is
-drawn without a background so your terminal's own colours and transparency show
-through.
+Markdown as a page, a file tree, mouse and keyboard, a real system clipboard.
+The whole screen is your code. The only chrome is one status line at the bottom,
+and even that is drawn without a background so your terminal's own colours and
+transparency show through.
 
 ## Install
+
+**macOS and Linux**, with [Homebrew](https://brew.sh):
 
 ```sh
 brew install wstran/tap/ocode
 ```
 
-Or build it yourself, which needs **Rust 1.88+** (pure-Rust dependencies, no C
+**Without Homebrew**, take the archive for your system from the
+[latest release](https://github.com/wstran/ocode/releases/latest). The program
+in it is one file that needs nothing else; put it in any folder on your `PATH`.
+On a Mac with Apple silicon, for example:
+
+```sh
+curl -fsSL https://github.com/wstran/ocode/releases/latest/download/ocode-aarch64-apple-darwin.tar.gz | tar xz
+./ocode-aarch64-apple-darwin/ocode README.md
+```
+
+| System | Archive |
+|--------|---------|
+| macOS, Apple silicon | `ocode-aarch64-apple-darwin.tar.gz` |
+| macOS, Intel | `ocode-x86_64-apple-darwin.tar.gz` |
+| Linux, x86-64 | `ocode-x86_64-unknown-linux-musl.tar.gz` |
+| Linux, ARM | `ocode-aarch64-unknown-linux-musl.tar.gz` |
+| Windows, x86-64 | `ocode-x86_64-pc-windows-msvc.zip` |
+
+**From source**, with Rust 1.88 or newer (pure-Rust dependencies, no C
 compiler):
 
 ```sh
-git clone https://github.com/wstran/ocode
-cd ocode
-cargo install --path .
+cargo install --locked --git https://github.com/wstran/ocode
 ```
+
+`ocode` is written and used every day on a Mac. The Linux and Windows builds
+pass the same tests but have had fewer people in front of them, and on Windows
+there is no Lean panel. If something is off,
+[say so](https://github.com/wstran/ocode/issues).
 
 ## Usage
 
 ```sh
 ocode               # browse the current directory
 ocode src/main.rs   # open a file
+ocode README.md     # read a document, formatted
 ocode ./project     # open a directory (file tree)
 ocode --style       # change the colour scheme
 ```
@@ -46,6 +76,8 @@ ocode --style       # change the colour scheme
 
 - **Fast on big files.** Rope buffer, incremental highlighting, and no polling
   loop: it sits at roughly 0% CPU when you are not typing.
+- **Markdown as a page.** Headings, tables, code, pictures and formulas instead
+  of the marks they are written with, and `Ctrl+P` for the source.
 - **Mouse and keyboard.** Click to place the caret, drag or `Shift`+click to
   select, wheel to scroll, click the tree to open files.
 - **Real selection and clipboard.** Select, then `Ctrl+C`/`X`/`V` and paste into
@@ -58,7 +90,7 @@ ocode --style       # change the colour scheme
 - **Images, binaries and metadata.** PNG/JPEG/GIF/BMP/WebP render inline in
   terminals that speak the kitty graphics protocol. Anything else opens as its
   metadata plus the whole file in hex, never an error.
-- **15 themes, 119 languages** out of the box, and it only ever recolours your
+- **16 themes, 119 languages** out of the box, and it only ever recolours your
   code, never the background.
 
 ## Keyboard
@@ -73,6 +105,7 @@ application. Hold `Shift` with any motion to select instead of move.
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / cut / paste |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo (`Ctrl+Shift+Z` also redoes) |
 | `Ctrl+F` | Find |
+| `Ctrl+P` | Markdown: from the formatted page to its source, and back |
 | `Ctrl+B` | File tree: show, focus, hide |
 | `Ctrl+R` | Reload from disk |
 | `Ctrl+G` | Lean: show or hide the goals panel |
@@ -110,6 +143,34 @@ application. Hold `Shift` with any motion to select instead of move.
 `Tab` and `Ctrl+/` both work on a multi-line selection, keep the selection
 afterwards so you can press again, and undo in one step.
 
+## Markdown
+
+<p align="center">
+  <img src="docs/markdown.png" alt="a README shown as a page: a picture, a link, inline code and a coloured code block" width="900">
+</p>
+
+A `.md` file opens as a page to read: wrapped to a comfortable width, with
+tables that fit, nested lists, quotes, GitHub's alerts, task lists, footnotes
+and front matter. The HTML that READMEs lean on is understood too. Code blocks
+are coloured as the language they name, and `$\alpha^2 \leq x_i$` reads as
+α² ≤ xᵢ. In Ghostty and Kitty, the pictures of the document are drawn where they
+stand; elsewhere they are a line you can open. Nothing is fetched from the
+network: a picture on the web stays a link.
+
+`Ctrl+P` goes to the source to edit it, and back, keeping your place both ways.
+
+| On the page | Action |
+|-------------|--------|
+| `↑` `↓` · wheel | Scroll |
+| `Space` or `PageDown` · `PageUp` | Next screen · the one before |
+| `⌥ ↑/↓` (macOS) · `Ctrl ↑/↓` | Previous / next heading |
+| `Home` · `End` | Top · bottom |
+| `Tab` · `Shift+Tab` | Point at the next link · the one before |
+| `Enter`, or a second click on the link | Follow it: a heading, another file, or your browser. `Ctrl+O` comes back |
+| Drag, double-click, triple-click | Select text, a word, a paragraph |
+| `Ctrl+C` · `Ctrl+A` | Copy the selection as plain text · select all |
+| `Ctrl+F` | Find, also across the places a line was wrapped at |
+
 ## Mouse
 
 | Action | Effect |
@@ -136,7 +197,7 @@ exit, so your terminal's own shift-selection is untouched everywhere else.
 ## Find
 
 <p align="center">
-  <img src="docs/find.png" alt="find highlighting every match, with the current one selected" width="900">
+  <img src="docs/find.png" alt="find tinting every match, with the current one standing out" width="900">
 </p>
 
 `Ctrl+F` starts with whatever you had selected as the query. Every occurrence is
@@ -150,16 +211,25 @@ Open it with `Enter` from the welcome screen, or `Ctrl+B` from anywhere.
 `↑`/`↓` move, `→`/`←` expand and collapse, `Enter` or `Space` opens, `Tab`
 returns to the editor. It re-reads the folder as files appear and disappear.
 
+In Ghostty and WezTerm each file has an icon, because those terminals carry the
+[Nerd Fonts](https://www.nerdfonts.com) symbols whatever font you use. With a
+patched font in another terminal, turn them on in the [config](#config).
+
 ## Styles
 
-A scheme recolours your **code**; your terminal background is never painted
-over. **15 are built in** (`base16-*`, Solarized, Dracula, One Dark, and more).
-Drop a `.tmTheme` into `~/.config/ocode/themes/` for others. Your pick is saved
-the first time you launch, and `ocode --style` reopens the picker.
+<p align="center">
+  <img src="docs/styles.png" alt="choosing a style, with each one's colours beside its name and a preview" width="900">
+</p>
 
-The chrome follows the theme too: gutter, tree, selection and status text are
-all derived from the active scheme, so switching themes recolours the whole
-interface, not just the code.
+A scheme recolours your **code**; your terminal background is never painted
+over. **16 are built in**: Lunarpunk, made for ocode, and `base16-*`, Solarized,
+Dracula, One Dark and more. Drop a `.tmTheme` into `~/.config/ocode/themes/` for
+others. Your pick is saved the first time you launch, and `ocode --style`
+reopens the picker.
+
+The chrome follows the theme too: tree, line numbers, selection, borders and
+status text all take their colours from the active scheme, so switching themes
+recolours the whole interface, not just the code.
 
 ## Languages
 
@@ -227,7 +297,7 @@ while it checks; `ocode` only wakes to show what it found.
 **Go to definition.** `Ctrl+D` (or `F12`) opens the definition of the name
 under the caret, in your project, in Mathlib or in Lean itself, and `Ctrl+O`
 comes back, as many steps as you went. Mathlib, Lean's own source and anything
-else under a project's `.lake` folder opens read-only, marked `[READ]`, however
+else under a project's `.lake` folder opens read-only, marked `READ`, however
 you reach it, so it cannot be changed by accident. It is read, not checked:
 handed a dependency's file, Lake sets that dependency up as a project of its
 own and fetches its packages all over again, so the panel steps aside there and
@@ -378,18 +448,35 @@ Inline images need a terminal that speaks the **kitty graphics protocol**
 
 ## Config
 
-Everything lives in `~/.config/ocode/`: the saved theme in `config`, extra
-themes in `themes/`, extra grammars in `syntaxes/`. The pre-rename location
+Everything lives in `~/.config/ocode/`: settings in `config`, extra themes in
+`themes/`, extra grammars in `syntaxes/`. The pre-rename location
 `~/.config/opencode/` is still read, so an existing install keeps its settings.
+
+`config` holds one `name = value` to a line. All of them can be left out:
+
+| Setting | Values | Without it |
+|---------|--------|------------|
+| `theme` | a name from `ocode --style` | asked for at the first start |
+| `markdown` | `source` to open Markdown in the editor | a formatted page |
+| `icons` | `on` or `off` | on where the terminal is known to have the symbols |
+| `pictures` | `on` or `off` | on in Ghostty and Kitty |
+
+## Contributing
+
+Bug reports, fixes, themes and grammars are welcome.
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to build and check a change,
+[CHANGELOG.md](CHANGELOG.md) what each release brought, and
+[SECURITY.md](SECURITY.md) how to report a security problem in private.
 
 ## License
 
-[MIT](LICENSE). Bundled themes and grammars are MIT by their authors, and the
-Lean abbreviation table is Apache-2.0 from
-[vscode-lean4](https://github.com/leanprover/vscode-lean4), see the `NOTICE`
-files. Built with [ratatui](https://github.com/ratatui/ratatui),
+[MIT](LICENSE): use it, change it and pass it on, for anything. Bundled themes
+and grammars are MIT by their authors, and the Lean abbreviation table is
+Apache-2.0 from [vscode-lean4](https://github.com/leanprover/vscode-lean4), see
+the `NOTICE` files. Built with [ratatui](https://github.com/ratatui/ratatui),
 [crossterm](https://github.com/crossterm-rs/crossterm),
 [ropey](https://github.com/cessen/ropey),
 [syntect](https://github.com/trishume/syntect),
+[pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark),
 [arboard](https://github.com/1Password/arboard) and
 [image](https://github.com/image-rs/image).

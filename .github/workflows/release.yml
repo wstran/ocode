@@ -56,7 +56,7 @@ jobs:
       - name: It starts, and needs nothing that has to be installed first
         run: |
           "target/$TARGET/release/ocode" --version
-          if grep -aqi vcruntime "target/$TARGET/release/ocode"*; then
+          if [ "$RUNNER_OS" = Windows ] && grep -aqi 'vcruntime140[_0-9]*\.dll' "target/$TARGET/release/ocode.exe"; then
             echo "It asks for the Visual C++ runtime"
             exit 1
           fi

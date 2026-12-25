@@ -1364,7 +1364,7 @@ impl App {
                     self.lean_missing = matches!(why, lean::Unavailable::NotInstalled);
 
                     self.set_error(match why {
-                        lean::Unavailable::NotInstalled => format!("Lean is not installed: {}", INSTALL_LEAN),
+                        lean::Unavailable::NotInstalled => format!("Lean is not installed: {INSTALL_LEAN}"),
 
                         lean::Unavailable::Spawn(e) => format!("Lean could not start: {e}"),
                     });

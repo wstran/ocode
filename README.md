@@ -20,7 +20,7 @@ through.
 brew install wstran/tap/ocode
 ```
 
-Or build it yourself, which needs **Rust 1.85+** (pure-Rust dependencies, no C
+Or build it yourself, which needs **Rust 1.88+** (pure-Rust dependencies, no C
 compiler):
 
 ```sh

@@ -112,10 +112,7 @@ fn four_cc(bytes: &[u8]) -> String {
 /// which is worse than showing nothing.
 fn pdf_text(bytes: &[u8]) -> Option<String> {
     if let Some(rest) = bytes.strip_prefix(&[0xfe, 0xff]) {
-        let units: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|p| u16::from_be_bytes([p[0], p[1]]))
-            .collect();
+        let units: Vec<u16> = rest.as_chunks().0.iter().map(|pair| u16::from_be_bytes(*pair)).collect();
 
         let decoded: String = String::from_utf16_lossy(&units)
             .chars()
@@ -692,7 +689,7 @@ impl Value<'_> {
 
         let den = b.u32(4, self.big)? as f64;
 
-        (den != 0.0).then(|| num / den)
+        (den != 0.0).then_some(num / den)
     }
 
     /// Degrees/minutes/seconds triple, as used by the GPS tags.
@@ -708,7 +705,7 @@ impl Value<'_> {
 
             let den = b.u32(i * 8 + 4, self.big)? as f64;
 
-            (den != 0.0).then(|| num / den)
+            (den != 0.0).then_some(num / den)
         };
 
         Some(part(0)? + part(1)? / 60.0 + part(2)? / 3600.0)

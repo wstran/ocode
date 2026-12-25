@@ -2,12 +2,11 @@
 name = "ocode"
 version = "1.2.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 description = "A fast, no-frills terminal code reader and editor — open a file or folder and read syntax-highlighted code, then edit, all in your terminal."
 authors = ["Wilson Tran"]
 license = "MIT"
 repository = "https://github.com/wstran/ocode"
-homepage = "https://github.com/wstran/ocode"
 readme = "README.md"
 keywords = ["tui", "editor", "terminal", "cli", "syntax"]
 categories = ["command-line-utilities", "text-editors"]
@@ -28,6 +27,12 @@ ropey = "1.6.1"
 serde = { version = "1.0.228", default-features = false, features = ["std"] }
 serde_json = "1.0.150"
 syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
+
+[lints.clippy]
+# The tests of `highlight.rs` stand in the middle of it.
+items_after_test_module = "allow"
+# An `if let` inside an `if` reads better than a chain of both.
+collapsible_if = "allow"
 
 [profile.release]
 opt-level = 3

@@ -1252,7 +1252,11 @@ impl App {
     /// file is open. Runs once per turn of the main loop, never from `new`, so
     /// building an `App` (as every test does) starts no process.
     pub fn service_lean(&mut self) {
-        let Some(path) = self.buffer.as_ref().filter(|b| b.is_lean()).map(|b| b.path.clone()) else {
+        // The server is told of files by address, which is worked out here for
+        // Unix paths only.
+        let lean_file = self.buffer.as_ref().filter(|b| b.is_lean() && cfg!(unix));
+
+        let Some(path) = lean_file.map(|b| b.path.clone()) else {
             self.stop_lean();
 
             return;

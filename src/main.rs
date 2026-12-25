@@ -46,7 +46,9 @@ type Painted = Option<(u64, (u16, u16, u16, u16))>;
 // shift+click to us instead of using shift for its own selection, so Shift+click
 // can extend the editor selection. It is scoped to this program and reset on
 // exit, so the terminal's shift-selection is untouched everywhere else.
+#[cfg(not(windows))]
 const MOUSE_ON: &[u8] = b"\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[>1s";
+#[cfg(not(windows))]
 const MOUSE_OFF: &[u8] = b"\x1b[>0s\x1b[?1006l\x1b[?1002l\x1b[?1000l";
 
 /// ocode — a fast terminal code reader & editor.
@@ -202,6 +204,21 @@ fn drain_input(app: &mut App) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(windows))]
+fn set_mouse(on: bool) -> io::Result<()> {
+    let mut stdout = io::stdout();
+
+    stdout.write_all(if on { MOUSE_ON } else { MOUSE_OFF })?;
+
+    stdout.flush()
+}
+
+/// Windows reports the mouse through its console and not as escape codes.
+#[cfg(windows)]
+fn set_mouse(on: bool) -> io::Result<()> {
+    if on { execute!(io::stdout(), event::EnableMouseCapture) } else { execute!(io::stdout(), event::DisableMouseCapture) }
+}
+
 fn setup_terminal() -> Result<Tui> {
     install_panic_hook();
 
@@ -211,9 +228,7 @@ fn setup_terminal() -> Result<Tui> {
 
     execute!(stdout, EnterAlternateScreen).context("entering alternate screen")?;
 
-    stdout.write_all(MOUSE_ON).context("enabling mouse reporting")?;
-
-    stdout.flush().context("enabling mouse reporting")?;
+    set_mouse(true).context("enabling mouse reporting")?;
 
     let backend = CrosstermBackend::new(stdout);
 
@@ -221,12 +236,11 @@ fn setup_terminal() -> Result<Tui> {
 }
 
 fn restore_terminal(terminal: &mut Tui) -> Result<()> {
-    disable_raw_mode().context("disabling raw mode")?;
+    // In this order: on Windows, turning the mouse off brings back the console
+    // as it was when the mouse was turned on, which was raw.
+    set_mouse(false).context("disabling mouse reporting")?;
 
-    terminal
-        .backend_mut()
-        .write_all(MOUSE_OFF)
-        .context("disabling mouse reporting")?;
+    disable_raw_mode().context("disabling raw mode")?;
 
     execute!(terminal.backend_mut(), LeaveAlternateScreen).context("leaving alternate screen")?;
 
@@ -241,11 +255,12 @@ fn install_panic_hook() {
     let hook = panic::take_hook();
 
     panic::set_hook(Box::new(move |info| {
-        let _ = disable_raw_mode();
-
         // Leaving mouse reporting on would spray escape codes into the user's
-        // shell on every click after the crash.
-        let _ = io::stdout().write_all(MOUSE_OFF);
+        // shell on every click after the crash. Off before raw mode, as in
+        // `restore_terminal`.
+        let _ = set_mouse(false);
+
+        let _ = disable_raw_mode();
 
         let _ = execute!(io::stdout(), LeaveAlternateScreen);
 

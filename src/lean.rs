@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use ropey::Rope;
 use serde_json::{Value, json};
 
+use crate::config;
 use crate::lsp::{Server, Stopped};
 
 /// How long after an edit results are still expected. The server reports that
@@ -902,7 +903,7 @@ pub fn is_library(root: &Path, path: &Path) -> bool {
 pub fn in_dependency(path: &Path) -> bool {
     let path = canonical(path);
 
-    let in_elan = std::env::var_os("HOME").is_some_and(|home| path.starts_with(canonical(&Path::new(&home).join(".elan"))));
+    let in_elan = config::home().is_some_and(|home| path.starts_with(canonical(&home.join(".elan"))));
 
     in_elan || in_lake(&path)
 }
@@ -1066,7 +1067,7 @@ fn find_program(name: &str) -> Option<PathBuf> {
         .map(|path| std::env::split_paths(&path).map(|dir| dir.join(name)).collect::<Vec<_>>())
         .unwrap_or_default();
 
-    let from_elan = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".elan").join("bin").join(name));
+    let from_elan = config::home().map(|home| home.join(".elan").join("bin").join(name));
 
     on_path.into_iter().chain(from_elan).find(|candidate| candidate.is_file())
 }

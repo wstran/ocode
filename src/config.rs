@@ -27,10 +27,11 @@ fn dir_named(name: &str) -> Option<PathBuf> {
         }
     }
 
-    std::env::var("HOME")
-        .ok()
-        .filter(|h| !h.is_empty())
-        .map(|home| PathBuf::from(home).join(".config").join(name))
+    home().map(|home| home.join(".config").join(name))
+}
+
+pub fn home() -> Option<PathBuf> {
+    std::env::home_dir().filter(|home| !home.as_os_str().is_empty())
 }
 
 /// Folders users drop extra `.tmTheme` files into; loaded at startup. The

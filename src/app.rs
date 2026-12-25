@@ -233,6 +233,9 @@ impl App {
         } else {
             let root = buffer::parent_dir(&path);
 
+            // Spelled the way the tree spells it, which knows it by that.
+            let path = root.join(path.file_name().unwrap_or_default());
+
             match media::classify(&path)? {
                 Loaded::Text => {
                     let syntax = highlighter.syntax_name_for_path(&path);

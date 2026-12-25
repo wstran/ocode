@@ -1570,10 +1570,10 @@ fn byte_to_char(s: &str, byte_idx: usize) -> usize {
 }
 
 #[allow(dead_code)]
+/// The folder a file is in. For a bare name that is the current one, and not
+/// the empty path the name's parent is.
 pub fn parent_dir(path: &Path) -> PathBuf {
-    path.parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."))
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf()
 }
 
 fn file_mtime(path: &Path) -> Option<SystemTime> {
@@ -1654,6 +1654,15 @@ mod tests {
             "fn f() {\n    // let x = 1;\n    // let y = 2;\n}\n",
             "each toggle is a single undo step"
         );
+    }
+
+    #[test]
+    fn a_bare_name_is_in_the_current_folder() {
+        assert_eq!(parent_dir(Path::new("README.md")), Path::new("."));
+
+        assert_eq!(parent_dir(Path::new("src/ui.rs")), Path::new("src"));
+
+        assert_eq!(parent_dir(Path::new("/a.rs")), Path::new("/"));
     }
 
     #[test]

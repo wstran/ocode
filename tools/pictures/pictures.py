@@ -442,6 +442,10 @@ if __name__ == "__main__":
 
     shutil.rmtree(STAGE, ignore_errors=True)
     shutil.copytree(HERE / "garden", STAGE)
+
+    # Under its real name `cargo install --git` would take it for a package of
+    # this repository, and ask which of the two is meant.
+    (STAGE / "manifest.toml").rename(STAGE / "Cargo.toml")
     moon(STAGE / "docs" / "moon.png")
     song(STAGE / "song.mp3")
 

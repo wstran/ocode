@@ -157,6 +157,9 @@ impl Pictures {
             self.cell = cell;
 
             self.generation += 1;
+
+            // Sent with the pixels the old cells had, they would be blurred.
+            self.drop_all_but(|_| false);
         }
     }
 
@@ -395,6 +398,40 @@ mod tests {
         pictures.forget();
 
         assert_eq!(sent(&mut pictures), format!("\x1b_Ga=d,d=I,i={},q=2\x1b\\", smaller.id));
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Zooming the font leaves the picture on as many cells, with more pixels.
+    #[test]
+    fn a_picture_is_sent_again_when_the_font_gets_larger() {
+        let mut pictures = Pictures::new(true);
+
+        let path = picture("zoom", 1920, 960);
+
+        pictures.measure_cell((800, 400), (100, 25));
+
+        let before = pictures.frame(&path, None, (40, 20)).unwrap();
+
+        assert!(!pictures.ready(before));
+
+        let small = sent(&mut pictures);
+
+        let generation = pictures.generation;
+
+        pictures.measure_cell((1600, 800), (100, 25));
+
+        assert_ne!(pictures.generation, generation, "the page is laid out again");
+
+        let after = pictures.frame(&path, None, (40, 20)).unwrap();
+
+        assert_eq!((after.cols, after.rows), (before.cols, before.rows));
+
+        assert!(!pictures.ready(after));
+
+        let large = sent(&mut pictures);
+
+        assert!(large.contains(&format!("a=d,d=I,i={}", before.id)) && large.len() > small.len(), "{} and {}", small.len(), large.len());
 
         let _ = std::fs::remove_file(path);
     }

@@ -1,6 +1,6 @@
 [package]
 name = "ocode"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2024"
 rust-version = "1.88"
 description = "A fast, no-frills terminal code reader and editor — open a file or folder and read syntax-highlighted code, then edit, all in your terminal."

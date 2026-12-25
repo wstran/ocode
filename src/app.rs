@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -58,6 +58,9 @@ const TREE_SCROLL_STEP: isize = 1;
 /// How to install Lean, short enough for the status bar and to copy from it.
 pub const INSTALL_LEAN: &str = "brew install elan-init && elan default stable";
 
+/// How long the welcome screen's wordmark takes to form.
+const INTRO: Duration = Duration::from_millis(900);
+
 /// A dependency's or a toolchain's Lean source is read, never edited, however
 /// it was reached: from the command line, the tree or a definition.
 fn mark_dependency(buf: &mut Buffer) {
@@ -100,6 +103,12 @@ pub struct App {
     /// Rows the inspector can show at once, recorded each render so paging and
     /// clamping know the step.
     pub media_rows: usize,
+
+    /// When the welcome screen's wordmark started to form; `None` once it has.
+    intro: Option<Instant>,
+
+    /// Whether the terminal has the symbols for file icons.
+    pub icons: bool,
 
     pub tree: FileTree,
 
@@ -265,7 +274,7 @@ impl App {
             None => Some(highlighter.current_theme()),
         };
 
-        Ok(Self {
+        let mut app = Self {
             buffer,
             media,
             image_cells: None,
@@ -273,6 +282,8 @@ impl App {
             media_scroll: 0,
             media_info: false,
             media_rows: 1,
+            intro: None,
+            icons: crate::icons::wanted(),
             tree: FileTree::new(tree_root),
             highlighter,
             focus,
@@ -311,7 +322,13 @@ impl App {
             actions_wanted: false,
             definition_wanted: false,
             jumps: Vec::new(),
-        })
+        };
+
+        if let Some(path) = app.open_path().map(Path::to_path_buf) {
+            app.tree.select(&path);
+        }
+
+        Ok(app)
     }
 
     pub fn on_key(&mut self, key: KeyEvent) {
@@ -683,6 +700,19 @@ impl App {
         self.tree.scroll_view(delta, visible);
 
         self.tree_scroll_free = true;
+    }
+
+    /// The file on screen, text or not.
+    pub fn open_path(&self) -> Option<&Path> {
+        match (&self.buffer, &self.media) {
+            (Some(buf), _) => Some(&buf.path),
+
+            (None, Some(Media::Image(doc))) => Some(&doc.path),
+
+            (None, Some(Media::Binary(doc))) => Some(&doc.path),
+
+            (None, None) => None,
+        }
     }
 
     fn on_editor_mouse(&mut self, ev: MouseEvent) {
@@ -1234,6 +1264,12 @@ impl App {
             let poll = Duration::from_millis(1000);
 
             wake = Some(wake.map_or(poll, |w| w.min(poll)));
+        }
+
+        if self.intro.is_some() && self.on_welcome() {
+            let frame = Duration::from_millis(33);
+
+            wake = Some(wake.map_or(frame, |w| w.min(frame)));
         }
 
         // Quickly while Lean is working, so its results show as they come; an
@@ -1800,11 +1836,28 @@ impl App {
 
         self.poll_disk();
 
+        if self.intro_progress() >= 1.0 {
+            self.intro = None;
+        }
+
         // A refresh reorders rows as files appear or disappear, so a click armed
         // against the old list would now point at a different file.
         if self.tree_visible && self.tree.poll() {
             self.tree_click = None;
         }
+    }
+
+    /// Let the wordmark form on the welcome screen. Asked for by the main loop
+    /// only, so that a test always sees it formed.
+    pub fn start_intro(&mut self) {
+        if self.on_welcome() && self.picker.is_none() {
+            self.intro = Some(Instant::now());
+        }
+    }
+
+    /// How far the wordmark has formed, from 0.0 to 1.0.
+    pub fn intro_progress(&self) -> f32 {
+        self.intro.map_or(1.0, |start| (start.elapsed().as_secs_f32() / INTRO.as_secs_f32()).min(1.0))
     }
 
     fn copy(&mut self) {

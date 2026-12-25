@@ -27,6 +27,7 @@ ropey = "1.6.1"
 serde = { version = "1.0.228", default-features = false, features = ["std"] }
 serde_json = "1.0.150"
 syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
+unicode-width = "0.2.2"
 
 [lints.clippy]
 # The tests of `highlight.rs` stand in the middle of it.

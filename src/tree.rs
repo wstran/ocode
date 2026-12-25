@@ -21,6 +21,9 @@ pub struct Node {
 pub struct FileTree {
     pub root: PathBuf,
 
+    /// What the root folder is called, also when it was opened as `.`.
+    pub name: String,
+
     pub nodes: Vec<Node>,
 
     pub selected: usize,
@@ -36,7 +39,10 @@ impl FileTree {
     pub fn new(root: PathBuf) -> Self {
         let nodes = read_dir(&root, 0);
 
+        let full = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+
         let mut tree = Self {
+            name: full.file_name().map_or_else(|| full.display().to_string(), |n| n.to_string_lossy().into_owned()),
             root,
             nodes,
             selected: 0,
@@ -51,6 +57,11 @@ impl FileTree {
 
     pub fn selected_node(&self) -> Option<&Node> {
         self.nodes.get(self.selected)
+    }
+
+    /// Move the selection to a file, if it is listed.
+    pub fn select(&mut self, path: &Path) {
+        self.selected = self.nodes.iter().position(|n| n.path == path).unwrap_or(self.selected);
     }
 
     /// Re-read the tree from disk, preserving which folders are expanded and the

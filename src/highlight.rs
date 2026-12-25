@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::io::Cursor;
 use std::path::Path;
 
@@ -16,6 +17,7 @@ const DEFAULT_THEME: &str = "base16-ocean.dark";
 /// licenses listed in assets/themes/NOTICE). Only their foreground colors are
 /// used; the terminal's own background is always preserved.
 const BUNDLED: &[(&str, &str)] = &[
+    ("Lunarpunk", include_str!("../assets/themes/Lunarpunk.tmTheme")),
     ("Dracula", include_str!("../assets/themes/Dracula.tmTheme")),
     ("One Dark", include_str!("../assets/themes/OneDark.tmTheme")),
     ("One Half Dark", include_str!("../assets/themes/OneHalfDark.tmTheme")),
@@ -110,6 +112,9 @@ pub struct SyntaxHighlighter {
 
     themes: Vec<(String, Theme)>,
 
+    /// The chrome colours of each theme, worked out the first time it is shown.
+    palettes: Vec<OnceCell<UiPalette>>,
+
     current: usize,
 }
 
@@ -148,9 +153,12 @@ impl SyntaxHighlighter {
             .position(|(name, _)| name == DEFAULT_THEME)
             .unwrap_or(0);
 
+        let palettes = themes.iter().map(|_| OnceCell::new()).collect();
+
         Self {
             syntax_set,
             themes,
+            palettes,
             current,
         }
     }
@@ -196,38 +204,9 @@ impl SyntaxHighlighter {
     /// Chrome colors derived from theme `idx`, so the picker can preview a
     /// theme's selection tint before it is applied.
     pub fn ui_palette_for(&self, idx: usize) -> UiPalette {
-        let settings = &self.themes[idx.min(self.themes.len() - 1)].1.settings;
+        let idx = idx.min(self.themes.len() - 1);
 
-        let raw_fg = settings
-            .foreground
-            .unwrap_or(SynColor { r: 171, g: 178, b: 191, a: 255 });
-
-        let bg = settings
-            .background
-            .unwrap_or(SynColor { r: 40, g: 44, b: 52, a: 255 });
-
-        // Some tmThemes set a muted global foreground and rely on per-scope
-        // colors for bright text; lift it to a readable floor on dark themes so
-        // chrome text never sinks into the background. Light themes keep their
-        // intentionally dark foreground.
-        let fg = ensure_readable(raw_fg, bg);
-
-        let selection = match settings.selection {
-            Some(sel) => flatten(sel, bg),
-            None => SynColor { r: 54, g: 78, b: 120, a: 255 },
-        };
-
-        // Warm tint for search matches, mixed into the theme background so it
-        // stays readable on dark and light themes and reads as a different
-        // thing from the selection (which is the current match).
-        let amber = SynColor { r: 209, g: 154, b: 102, a: 255 };
-
-        UiPalette {
-            fg: syn_to_color(fg),
-            dim: syn_to_color(blend(fg, bg, 0.5)),
-            selection: syn_to_color(selection),
-            search_match: syn_to_color(blend(bg, amber, 0.45)),
-        }
+        *self.palettes[idx].get_or_init(|| UiPalette::of(&self.themes[idx].1))
     }
 
     /// One-shot highlight of a small snippet with an arbitrary theme, used to
@@ -724,11 +703,33 @@ mod tests {
         for i in 0..h.theme_count() {
             let p = h.ui_palette_for(i);
 
-            for c in [p.fg, p.dim, p.selection] {
+            let name = h.theme_names()[i];
+
+            for c in [p.fg, p.dim, p.faint, p.accent, p.second, p.ok, p.warn, p.err, p.selection, p.search_match] {
                 assert!(matches!(c, Color::Rgb(..)), "chrome color must be solid rgb, got {c:?}");
             }
 
-            assert_ne!(p.fg, p.dim, "dim must read as distinct from fg (theme {i})");
+            assert_ne!(p.fg, p.dim, "dim must read as distinct from fg ({name})");
+
+            let bg = h.themes[i].1.settings.background.expect("every bundled theme says its background");
+
+            let rgb = |c: Color| match c {
+                Color::Rgb(r, g, b) => SynColor { r, g, b, a: 255 },
+
+                _ => unreachable!("checked above"),
+            };
+
+            for (part, c) in [("accent", p.accent), ("second", p.second), ("ok", p.ok), ("warn", p.warn), ("err", p.err)] {
+                let ratio = contrast(rgb(c), bg);
+
+                assert!(ratio >= READABLE, "{name}: {part} {c:?} is only {ratio:.1} against the background");
+
+                assert_ne!(c, p.fg, "{name}: {part} must stand out from the text");
+            }
+
+            assert_ne!(p.accent, p.second, "{name}: a gradient needs two ends");
+
+            assert!(contrast(rgb(p.fg), rgb(p.search_match)) >= READABLE, "{name}: a match can be read");
 
             // On dark themes the primary chrome foreground must clear the
             // readability floor so status/gutter text is never near-invisible.
@@ -1444,20 +1445,210 @@ fn load_user_themes(dir: &Path, themes: &mut Vec<(String, Theme)>) {
     }
 }
 
-/// Colors for the app's own chrome (status text, gutter, selection), taken from
-/// the active theme so the UI tracks the code. Only foregrounds and a solid
-/// selection tint are derived; the terminal background is never painted.
+/// Colors for the app's own chrome, taken from the active theme so the whole
+/// screen tracks the code. Only foregrounds and solid tints are derived; the
+/// terminal background is never painted.
 #[derive(Clone, Copy)]
 pub struct UiPalette {
     pub fg: Color,
 
     pub dim: Color,
 
+    /// Hairlines: borders and rules.
+    pub faint: Color,
+
+    /// Indent guides, which run through the code and must not compete with it.
+    pub guide: Color,
+
+    /// What is active: the mode, the pane with the keyboard, a link.
+    pub accent: Color,
+
+    /// The accent's partner: folders, headings, the far end of a gradient.
+    pub second: Color,
+
+    pub ok: Color,
+
+    pub warn: Color,
+
+    pub err: Color,
+
     pub selection: Color,
 
-    /// Background for search matches other than the current one, which is the
-    /// selection.
+    /// Background for search matches other than the current one, which stands
+    /// out from them in the accent colour.
     pub search_match: Color,
+
+    /// Text on the accent colour.
+    pub ink: Color,
+}
+
+/// Used where a theme has no colour of its own for the part.
+const ACCENT: SynColor = SynColor { r: 97, g: 175, b: 239, a: 255 };
+const OK: SynColor = SynColor { r: 152, g: 195, b: 121, a: 255 };
+const WARN: SynColor = SynColor { r: 209, g: 154, b: 102, a: 255 };
+const ERR: SynColor = SynColor { r: 224, g: 108, b: 117, a: 255 };
+
+const WHITE: SynColor = SynColor { r: 255, g: 255, b: 255, a: 255 };
+const BLACK: SynColor = SynColor { r: 0, g: 0, b: 0, a: 255 };
+
+/// Contrast every chrome colour keeps against the theme's background: what
+/// WCAG asks of interface parts.
+const READABLE: f32 = 3.0;
+
+impl UiPalette {
+    fn of(theme: &Theme) -> Self {
+        let settings = &theme.settings;
+
+        let raw_fg = settings
+            .foreground
+            .unwrap_or(SynColor { r: 171, g: 178, b: 191, a: 255 });
+
+        let bg = settings
+            .background
+            .unwrap_or(SynColor { r: 40, g: 44, b: 52, a: 255 });
+
+        // Some tmThemes set a muted global foreground and rely on per-scope
+        // colors for bright text; lift it to a readable floor on dark themes so
+        // chrome text never sinks into the background. Light themes keep their
+        // intentionally dark foreground.
+        let fg = ensure_readable(raw_fg, bg);
+
+        let selection = match settings.selection {
+            Some(sel) => flatten(sel, bg),
+            None => SynColor { r: 54, g: 78, b: 120, a: 255 },
+        };
+
+        let painter = Highlighter::new(theme);
+
+        // A scope the theme says nothing about comes back as plain text.
+        let plain = painter.get_default().foreground;
+
+        let token = |scope: &&str| Scope::new(scope).ok().map(|s| painter.style_for_stack(&[s]).foreground).filter(|c| *c != plain);
+
+        let vivid = |c: &SynColor, least: f32| hue_and_chroma(*c).1 >= least && contrast(*c, bg) >= READABLE;
+
+        let lively = |c: &SynColor| vivid(c, 0.12);
+
+        let hue = |c: SynColor| hue_and_chroma(c).0;
+
+        // A cool hue, so the accent is never taken for a warning or an error,
+        // and a washed-out one only when the theme has nothing stronger.
+        let cool = |least: f32| {
+            settings
+                .caret
+                .into_iter()
+                .chain(["entity.name.function", "storage.type", "keyword", "constant.language", "string"].iter().filter_map(token))
+                .find(|c| vivid(c, least) && (140.0..=300.0).contains(&hue(*c)))
+        };
+
+        let accent = cool(0.3).or_else(|| cool(0.12)).unwrap_or(ACCENT);
+
+        let apart = |c: &SynColor, from: SynColor| {
+            let gap = (hue(*c) - hue(from)).abs();
+
+            gap.min(360.0 - gap) >= 35.0
+        };
+
+        let second = ["keyword", "storage.type", "constant.language", "entity.name.class", "entity.name.function", "string"]
+            .iter()
+            .filter_map(token)
+            .find(|c| lively(c) && apart(c, accent))
+            .unwrap_or_else(|| blend(accent, fg, 0.5));
+
+        // Green, amber and red mean the same in every theme, so a theme's own
+        // shade is used only when its hue says the right thing.
+        let meaning = |from: f32, to: f32, scopes: &[&str], fallback: SynColor| {
+            scopes
+                .iter()
+                .filter_map(token)
+                .find(|c| lively(c) && (hue(*c) - from).rem_euclid(360.0) <= to - from)
+                .unwrap_or(fallback)
+        };
+
+        let ok = meaning(75.0, 180.0, &["markup.inserted", "string"], OK);
+
+        let warn = meaning(22.0, 65.0, &["markup.changed", "constant.numeric", "constant.language", "entity.name.class"], WARN);
+
+        let err = meaning(330.0, 378.0, &["markup.deleted", "invalid", "entity.name.tag", "keyword"], ERR);
+
+        let shown = |c: SynColor| syn_to_color(legible(c, bg));
+
+        Self {
+            fg: syn_to_color(fg),
+            dim: syn_to_color(blend(fg, bg, 0.5)),
+            faint: syn_to_color(blend(fg, bg, 0.82)),
+            guide: syn_to_color(blend(fg, bg, 0.88)),
+            accent: shown(accent),
+            second: shown(second),
+            ok: shown(ok),
+            warn: shown(warn),
+            err: shown(err),
+            selection: syn_to_color(selection),
+            search_match: syn_to_color(blend(bg, legible(accent, bg), 0.28)),
+            ink: syn_to_color(bg),
+        }
+    }
+}
+
+/// `a` mixed toward `b` by `t`; colours that are not RGB are left alone.
+pub fn mix(a: Color, b: Color, t: f32) -> Color {
+    let (Color::Rgb(ar, ag, ab), Color::Rgb(br, bg, bb)) = (a, b) else {
+        return a;
+    };
+
+    let from = SynColor { r: ar, g: ag, b: ab, a: 255 };
+
+    let to = SynColor { r: br, g: bg, b: bb, a: 255 };
+
+    syn_to_color(blend(from, to, t.clamp(0.0, 1.0)))
+}
+
+/// Hue in degrees, and chroma in `0.0..=1.0`.
+fn hue_and_chroma(c: SynColor) -> (f32, f32) {
+    let (r, g, b) = (c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0);
+
+    let max = r.max(g).max(b);
+
+    let chroma = max - r.min(g).min(b);
+
+    if chroma == 0.0 {
+        return (0.0, 0.0);
+    }
+
+    let sector = if max == r {
+        ((g - b) / chroma).rem_euclid(6.0)
+    } else if max == g {
+        (b - r) / chroma + 2.0
+    } else {
+        (r - g) / chroma + 4.0
+    };
+
+    (sector * 60.0, chroma)
+}
+
+/// WCAG contrast ratio, from 1.0 (the same) to 21.0 (black on white).
+fn contrast(a: SynColor, b: SynColor) -> f32 {
+    let linear = |v: u8| {
+        let v = v as f32 / 255.0;
+
+        if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+
+    let light = |c: SynColor| 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b);
+
+    let (x, y) = (light(a), light(b));
+
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+/// `c`, moved away from the background only as far as it takes to read it.
+fn legible(c: SynColor, bg: SynColor) -> SynColor {
+    let away = if luminance(bg) < 0.5 { WHITE } else { BLACK };
+
+    (0..=10)
+        .map(|step| blend(c, away, step as f32 / 10.0))
+        .find(|c| contrast(*c, bg) >= READABLE)
+        .unwrap_or(away)
 }
 
 /// Perceived luminance in `0.0..=1.0` (Rec. 601 weights).
@@ -1478,9 +1669,7 @@ fn ensure_readable(fg: SynColor, bg: SynColor) -> SynColor {
         return fg;
     }
 
-    let white = SynColor { r: 255, g: 255, b: 255, a: 255 };
-
-    blend(fg, white, (FLOOR - lum) / (1.0 - lum))
+    blend(fg, WHITE, (FLOOR - lum) / (1.0 - lum))
 }
 
 /// Mix `a` toward `b` by `t` (0.0 keeps `a`, 1.0 becomes `b`).

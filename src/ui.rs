@@ -1,45 +1,28 @@
+use std::path::{Path, MAIN_SEPARATOR};
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 
 use crate::abbrev;
 use crate::app::{App, Focus};
 use crate::buffer::{self, Buffer};
-use crate::highlight::UiPalette;
+use crate::highlight::{mix, UiPalette};
 use crate::complete;
+use crate::icons;
 use crate::lean::{Diagnostic, Severity};
+use crate::measure::{self, clip};
 use crate::media::{self, Media};
+use crate::tree::Node;
+use crate::welcome;
 
 const TREE_WIDTH: u16 = 32;
-
-// A fixed accent that reads as intentional UI on any dark theme. Text, dim and
-// selection are derived from the active theme instead (see UiPalette), so the
-// chrome tracks the code; no background is ever painted, so the terminal's own
-// background and any transparency show through, the status bar included.
-const ACCENT: Color = Color::Rgb(97, 175, 239);
-
-// Semantic status foregrounds: success, warning (unsaved / disk conflict) and
-// error. Mid-tones chosen to stay legible on any dark background.
-const OK: Color = Color::Rgb(152, 195, 121);
-const WARN: Color = Color::Rgb(209, 154, 102);
-const ERR: Color = Color::Rgb(224, 108, 117);
-
-const IS_MAC: bool = cfg!(target_os = "macos");
 
 /// A run of status-bar text with its own style. The bar is assembled from a
 /// list of these so each part (mode badge, path, warning) is colored on its own.
 type Seg = (String, Style);
-
-/// ASCII wordmark shown on the empty-state welcome screen, centered as a block.
-const LOGO: &[&str] = &[
-    r"                        _       ",
-    r"  ___    ___  ___    __| |  ___ ",
-    r" / _ \  / __|/ _ \  / _` | / _ \",
-    r"| (_) || (__| (_) || (_| ||  __/",
-    r" \___/  \___|\___/  \__,_| \___|",
-];
 
 // Built with concat! so the leading indentation is part of each literal —
 // a `\`-continuation would let Rust strip the spaces and flatten the preview.
@@ -59,6 +42,16 @@ const PREVIEW: &str = concat!(
     "    }\n",
     "}\n",
 );
+
+/// A box with rounded corners.
+fn pane(edge: Color) -> Block<'static> {
+    Block::bordered().border_type(BorderType::Rounded).border_style(Style::default().fg(edge))
+}
+
+/// Line numbers: there to be looked up, not read.
+fn number_colour(pal: UiPalette) -> Color {
+    mix(pal.dim, pal.faint, 0.45)
+}
 
 pub fn render(frame: &mut Frame, app: &mut App) {
     let root = frame.area();
@@ -130,7 +123,7 @@ fn infoview_width(app: &App, available: u16) -> Option<u16> {
 fn render_infoview(frame: &mut Frame, app: &mut App, area: Rect, pal: UiPalette) {
     let dim = Style::default().fg(pal.dim);
 
-    let mut block = Block::default().borders(Borders::ALL).border_style(dim).title(" Lean ");
+    let mut block = pane(pal.faint).title(Line::styled(" Lean ", dim));
 
     let inner = block.inner(area);
 
@@ -175,14 +168,14 @@ fn render_infoview(frame: &mut Frame, app: &mut App, area: Rect, pal: UiPalette)
 }
 
 fn infoview_lines(app: &App, width: usize, pal: UiPalette) -> Vec<Line<'static>> {
-    let heading = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
+    let heading = Style::default().fg(pal.accent).add_modifier(Modifier::BOLD);
 
     let dim = Style::default().fg(pal.dim);
 
     let mut out: Vec<Line<'static>> = Vec::new();
 
     if app.lean_here().is_none() && app.lean_missing {
-        return install_lines(width, heading, dim, Style::default().fg(pal.fg));
+        return install_lines(width, heading, pal);
     }
 
     let (Some(session), Some(buf)) = (app.lean_here(), app.buffer.as_ref()) else {
@@ -214,7 +207,7 @@ fn infoview_lines(app: &App, width: usize, pal: UiPalette) -> Vec<Line<'static>>
         Some(list) if list.is_empty() => {
             out.push(Line::styled("Goals", heading));
 
-            out.push(Line::styled("No goals", Style::default().fg(OK)));
+            out.push(Line::styled("No goals", Style::default().fg(pal.ok)));
         }
 
         Some(list) => {
@@ -276,7 +269,7 @@ fn infoview_lines(app: &App, width: usize, pal: UiPalette) -> Vec<Line<'static>>
                 Severity::Hint => "hint",
             };
 
-            out.push(Line::styled(label, Style::default().fg(severity_colour(d.severity))));
+            out.push(Line::styled(label, Style::default().fg(severity_colour(d.severity, pal))));
 
             for line in d.message.lines() {
                 out.extend(wrap(&[(Style::default().fg(pal.fg), line.replace("[apply] ", ""))], width));
@@ -309,7 +302,11 @@ fn infoview_lines(app: &App, width: usize, pal: UiPalette) -> Vec<Line<'static>>
 
 /// What the panel says when Lean is not installed: what it would add, and the
 /// two commands that get it, each on a line of its own so it can be copied.
-fn install_lines(width: usize, heading: Style, dim: Style, text: Style) -> Vec<Line<'static>> {
+fn install_lines(width: usize, heading: Style, pal: UiPalette) -> Vec<Line<'static>> {
+    let text = Style::default().fg(pal.fg);
+
+    let dim = Style::default().fg(pal.dim);
+
     let mut out = vec![Line::styled("Lean is not installed", heading)];
 
     let prose = |out: &mut Vec<Line<'static>>, words: &str, style: Style| {
@@ -321,7 +318,7 @@ fn install_lines(width: usize, heading: Style, dim: Style, text: Style) -> Vec<L
     out.push(Line::default());
 
     for command in ["brew install elan-init", "elan default stable"] {
-        out.push(Line::styled(format!("  {command}"), Style::default().fg(ACCENT)));
+        out.push(Line::styled(format!("  {command}"), Style::default().fg(pal.accent)));
     }
 
     out.push(Line::default());
@@ -529,25 +526,22 @@ fn render_picker(frame: &mut Frame, app: &App, area: Rect, pal: UiPalette) {
 
     let title = Line::from(Span::styled(
         format!("  ocode — choose a style ({count} available)"),
-        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
     ));
 
     frame.render_widget(Paragraph::new(title), rows[0]);
 
-    let cols = Layout::horizontal([Constraint::Length(30), Constraint::Min(0)]).split(rows[1]);
+    let cols = Layout::horizontal([Constraint::Length(TREE_WIDTH), Constraint::Min(0)]).split(rows[1]);
 
     render_theme_list(frame, app, cols[0], sel, count, pal);
 
     render_preview(frame, app, cols[1], sel, pal);
 
-    render_picker_footer(frame, rows[2], count, pal);
+    render_picker_footer(frame, rows[2], pal);
 }
 
 fn render_theme_list(frame: &mut Frame, app: &App, area: Rect, sel: usize, count: usize, pal: UiPalette) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(ACCENT))
-        .title(format!(" Styles ({count}) "));
+    let block = pane(pal.accent).title(format!(" Styles ({count}) "));
 
     let inner = block.inner(area);
 
@@ -571,15 +565,37 @@ fn render_theme_list(frame: &mut Frame, app: &App, area: Rect, sel: usize, count
         .map(|(row, name)| {
             let i = offset + row;
 
-            let marker = if i == sel { "› " } else { "  " };
+            // Its own colours beside each name, so the list can be judged
+            // without stepping through it.
+            let own = app.highlighter.ui_palette_for(i);
 
-            let mut style = Style::default().fg(pal.fg);
+            let swatch = [own.accent, own.second, own.ok, own.warn, own.err];
+
+            let base = if i == sel { Style::default().bg(pal.selection) } else { Style::default() };
+
+            let mut style = base.fg(pal.fg);
 
             if i == sel {
-                style = style.bg(pal.selection).add_modifier(Modifier::BOLD);
+                style = style.add_modifier(Modifier::BOLD);
             }
 
-            Line::from(Span::styled(format!("{marker}{name}"), style))
+            let room = (inner.width as usize).saturating_sub(swatch.len() + 3);
+
+            let name = clip(name, room);
+
+            let gap = " ".repeat(room.saturating_sub(measure::width(&name)) + 1);
+
+            let mut spans = vec![
+                Span::styled(if i == sel { "▌" } else { " " }, base.fg(pal.accent)),
+                Span::styled(name, style),
+                Span::styled(gap, base),
+            ];
+
+            spans.extend(swatch.map(|colour| Span::styled("●", base.fg(colour))));
+
+            spans.push(Span::styled(" ", base));
+
+            Line::from(spans)
         })
         .collect();
 
@@ -591,10 +607,9 @@ fn render_preview(frame: &mut Frame, app: &App, area: Rect, sel: usize, pal: UiP
 
     let tag = if app.highlighter.theme_is_dark(sel) { "dark" } else { "light" };
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(pal.dim))
-        .title(format!(" Preview · {} · {tag} ", names.get(sel).copied().unwrap_or("")));
+    let title = format!(" Preview · {} · {tag} ", names.get(sel).copied().unwrap_or(""));
+
+    let block = pane(pal.faint).title(Line::styled(title, Style::default().fg(pal.dim)));
 
     let inner = block.inner(area);
 
@@ -610,7 +625,7 @@ fn render_preview(frame: &mut Frame, app: &App, area: Rect, sel: usize, pal: UiP
         .map(|(i, spans)| {
             let mut out = vec![Span::styled(
                 format!("{:>num_w$} ", i + 1),
-                Style::default().fg(pal.dim),
+                Style::default().fg(number_colour(pal)),
             )];
 
             out.extend(spans.iter().map(|(style, text)| Span::styled(text.clone(), *style)));
@@ -624,19 +639,14 @@ fn render_preview(frame: &mut Frame, app: &App, area: Rect, sel: usize, pal: UiP
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn render_picker_footer(frame: &mut Frame, area: Rect, count: usize, pal: UiPalette) {
-    let word_jump = if IS_MAC { "⌥+←/→" } else { "Ctrl+←/→" };
-
+fn render_picker_footer(frame: &mut Frame, area: Rect, pal: UiPalette) {
     let keys = Line::from(Span::styled(
         "  ↑/↓ select     Enter apply & save     Esc quit",
         Style::default().fg(pal.fg),
     ));
 
     let info = Line::from(Span::styled(
-        format!(
-            "  {count} styles · word-jump {word_jump} · add .tmTheme in {} · change later: ocode --style",
-            crate::config::themes_dir_display()
-        ),
+        format!("  add .tmTheme files in {} · change later: ocode --style", crate::config::themes_dir_display()),
         Style::default().fg(pal.dim),
     ));
 
@@ -644,26 +654,13 @@ fn render_picker_footer(frame: &mut Frame, area: Rect, count: usize, pal: UiPale
 }
 
 fn render_tree(frame: &mut Frame, app: &mut App, area: Rect, pal: UiPalette) {
-    let title = app
-        .tree
-        .root
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(".")
-        .to_string();
-
     let focused = app.focus == Focus::Tree;
 
-    let border_style = if focused {
-        Style::default().fg(ACCENT)
-    } else {
-        Style::default().fg(pal.dim)
-    };
+    let (edge, title) = if focused { (pal.accent, pal.accent) } else { (pal.faint, pal.dim) };
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(border_style)
-        .title(format!(" {title} "));
+    let title = Style::default().fg(title).add_modifier(Modifier::BOLD);
+
+    let block = pane(edge).title(Line::styled(format!(" {} ", clip(&app.tree.name, TREE_WIDTH as usize - 6)), title));
 
     let inner = block.inner(area);
 
@@ -690,84 +687,84 @@ fn render_tree(frame: &mut Frame, app: &mut App, area: Rect, pal: UiPalette) {
         }
     }
 
-    let mut lines: Vec<Line> = Vec::with_capacity(visible);
-
     let end = (app.tree.scroll + visible).min(app.tree.nodes.len());
 
-    for idx in app.tree.scroll..end {
-        let node = &app.tree.nodes[idx];
+    let open = app.open_path();
 
-        let indent = "  ".repeat(node.depth);
+    let lines: Vec<Line> = app.tree.nodes[app.tree.scroll..end]
+        .iter()
+        .enumerate()
+        .map(|(row, node)| {
+            let look = RowLook {
+                selected: app.tree.scroll + row == app.tree.selected,
+                focused,
+                open: open == Some(node.path.as_path()),
+                icons: app.icons,
+            };
 
-        let marker = if node.is_dir {
-            if node.expanded {
-                "▾ "
-            } else {
-                "▸ "
-            }
-        } else {
-            "  "
-        };
-
-        let fg = if node.is_dir { ACCENT } else { pal.fg };
-
-        let mut style = Style::default().fg(fg);
-
-        if idx == app.tree.selected {
-            style = style.bg(pal.selection).add_modifier(Modifier::BOLD);
-        }
-
-        let text = format!("{indent}{marker}{}", node.name);
-
-        lines.push(Line::from(Span::styled(text, style)));
-    }
+            tree_row(node, inner.width as usize, look, pal)
+        })
+        .collect();
 
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-/// Centered logo + tagline shown when no file is open yet.
-fn render_welcome(frame: &mut Frame, area: Rect, pal: UiPalette) {
-    let width = area.width as usize;
+struct RowLook {
+    selected: bool,
 
-    let logo_w = LOGO.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+    /// Whether the keyboard is in the tree.
+    focused: bool,
 
-    let logo_pad = " ".repeat(width.saturating_sub(logo_w) / 2);
+    /// Whether this is the file on screen.
+    open: bool,
 
-    let nav = if IS_MAC { "⌥/Shift+arrows" } else { "Ctrl/Shift+arrows" };
-
-    let mut content: Vec<Line> = LOGO
-        .iter()
-        .map(|l| {
-            Line::from(Span::styled(
-                format!("{logo_pad}{l}"),
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            ))
-        })
-        .collect();
-
-    content.push(Line::from(""));
-
-    content.push(centered(width, "a fast terminal code reader & editor", Style::default().fg(pal.fg)));
-
-    content.push(Line::from(""));
-
-    content.push(centered(width, "Enter or Ctrl+B  browse files        Ctrl+Q  quit", Style::default().fg(pal.dim)));
-
-    content.push(centered(width, &format!("move with {nav}  ·  Ctrl+S save  ·  Ctrl+Z undo"), Style::default().fg(pal.dim)));
-
-    let top = (area.height as usize).saturating_sub(content.len()) / 2;
-
-    let mut lines: Vec<Line> = vec![Line::from(""); top];
-
-    lines.extend(content);
-
-    frame.render_widget(Paragraph::new(lines), area);
+    icons: bool,
 }
 
-fn centered(width: usize, text: &str, style: Style) -> Line<'static> {
-    let pad = " ".repeat(width.saturating_sub(text.chars().count()) / 2);
+/// One entry of the tree across the whole pane, so the selected one reads as a
+/// bar and not as a marked word.
+fn tree_row(node: &Node, width: usize, look: RowLook, pal: UiPalette) -> Line<'static> {
+    let base = if look.selected { Style::default().bg(pal.selection) } else { Style::default() };
 
-    Line::from(Span::styled(format!("{pad}{text}"), style))
+    let (mark, mark_colour) = match (look.icons, node.is_dir) {
+        (true, true) => icons::folder(node.expanded, pal),
+
+        (true, false) => icons::file(&node.name, pal),
+
+        (false, true) => (if node.expanded { '▾' } else { '▸' }, pal.second),
+
+        (false, false) => (' ', pal.fg),
+    };
+
+    let colour = match (look.open, node.is_dir) {
+        (true, _) => pal.accent,
+
+        (false, true) => pal.second,
+
+        (false, false) => pal.fg,
+    };
+
+    let hidden = node.name.starts_with('.') && !look.open;
+
+    let mut style = base.fg(if hidden { mix(colour, pal.dim, 0.75) } else { colour });
+
+    if look.selected {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+
+    let room = width.saturating_sub(3 + 2 * node.depth);
+
+    let name = clip(&node.name, room);
+
+    let rest = " ".repeat(room.saturating_sub(measure::width(&name)));
+
+    Line::from(vec![
+        Span::styled(if look.selected && look.focused { "▌" } else { " " }, base.fg(pal.accent)),
+        Span::styled("│ ".repeat(node.depth), base.fg(pal.faint)),
+        Span::styled(format!("{mark} "), base.fg(mark_colour)),
+        Span::styled(name, style),
+        Span::styled(rest, base),
+    ])
 }
 
 fn render_editor(frame: &mut Frame, app: &mut App, area: Rect, pal: UiPalette) {
@@ -782,7 +779,7 @@ fn render_editor(frame: &mut Frame, app: &mut App, area: Rect, pal: UiPalette) {
     if app.buffer.is_none() {
         app.editor_area = None;
 
-        render_welcome(frame, area, pal);
+        welcome::render(frame, area, pal, app.intro_progress());
 
         return;
     }
@@ -796,6 +793,8 @@ fn render_editor(frame: &mut Frame, app: &mut App, area: Rect, pal: UiPalette) {
         .map(|s| s.query.clone())
         .filter(|q| !q.is_empty())
         .unwrap_or_default();
+
+    let selected = selected_style(app, pal);
 
     // Lean's diagnostics belong to the file it checks; a library file being
     // read gets none of the project file's.
@@ -866,9 +865,9 @@ fn render_editor(frame: &mut Frame, app: &mut App, area: Rect, pal: UiPalette) {
         }
 
         let num_style = if li == buf.cursor_line {
-            Style::default().fg(pal.fg)
+            Style::default().fg(pal.accent).add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(pal.dim)
+            Style::default().fg(number_colour(pal))
         };
 
         let gutter = Span::styled(format!("{:>w$}", li + 1, w = num_w), num_style);
@@ -882,7 +881,7 @@ fn render_editor(frame: &mut Frame, app: &mut App, area: Rect, pal: UiPalette) {
             .min();
 
         let marker = match worst {
-            Some(severity) => Span::styled("●", Style::default().fg(severity_colour(severity))),
+            Some(severity) => Span::styled("●", Style::default().fg(severity_colour(severity, pal))),
 
             None if lean.is_some_and(|s| s.is_processing(li)) => Span::styled("│", Style::default().fg(pal.dim)),
 
@@ -932,7 +931,7 @@ fn render_editor(frame: &mut Frame, app: &mut App, area: Rect, pal: UiPalette) {
 
                 let end = d.end.clamp(line_start, line_end) - line_start;
 
-                (start, end.max(start + 1), Some(severity_colour(d.severity)))
+                (start, end.max(start + 1), Some(severity_colour(d.severity, pal)))
             })
             .collect();
 
@@ -946,10 +945,12 @@ fn render_editor(frame: &mut Frame, app: &mut App, area: Rect, pal: UiPalette) {
 
         let marks = Marks {
             selection: sel,
-            selection_bg: pal.selection,
+            selected,
             hits: &hits,
-            hit_bg: pal.search_match,
+            hit: hit_style(pal),
             underlines,
+            guides: buf.guides(li),
+            guide: pal.guide,
         };
 
         if let Some(cached) = buf.hl.line(li) {
@@ -1091,11 +1092,9 @@ fn list_box(frame: &mut Frame, area: Rect, (cx, cy): (u16, u16), list: ListBox, 
 
     lines.push(Line::styled(format!(" {}", clip(&foot, inner)), Style::default().fg(pal.dim)));
 
-    let block = Block::default().borders(Borders::ALL).border_style(Style::default().fg(pal.dim));
-
     frame.render_widget(Clear, rect);
 
-    frame.render_widget(Paragraph::new(lines).block(block), rect);
+    frame.render_widget(Paragraph::new(lines).block(pane(pal.dim)), rect);
 }
 
 fn render_media(frame: &mut Frame, app: &mut App, area: Rect, pal: UiPalette) {
@@ -1167,7 +1166,7 @@ fn render_inspector(frame: &mut Frame, app: &mut App, area: Rect, pal: UiPalette
 
     let value = Style::default().fg(pal.fg);
 
-    let title = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
+    let title = Style::default().fg(pal.accent).add_modifier(Modifier::BOLD);
 
     // Line up the values in a column, but never let a long label crowd them out.
     let label_w = meta
@@ -1229,21 +1228,26 @@ fn render_inspector(frame: &mut Frame, app: &mut App, area: Rect, pal: UiPalette
 fn render_status(frame: &mut Frame, app: &App, area: Rect, pal: UiPalette) {
     let width = area.width as usize;
 
-    let badge = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
+    let badge = Style::default().fg(pal.accent).add_modifier(Modifier::BOLD);
 
     let text = Style::default().fg(pal.fg);
 
     let dim = Style::default().fg(pal.dim);
 
-    let warn = Style::default().fg(WARN).add_modifier(Modifier::BOLD);
+    let warn = Style::default().fg(pal.warn).add_modifier(Modifier::BOLD);
 
     let conflict = app.search.is_none() && app.buffer.as_ref().is_some_and(|b| b.disk_changed);
 
     let (left, right): (Vec<Seg>, Vec<Seg>) = if let Some(search) = &app.search {
-        (
-            vec![(" Find: ".to_string(), badge), (search.query.clone(), text)],
-            vec![(" Enter: next match  Esc: close ".to_string(), dim)],
-        )
+        let left = vec![(" FIND  ".to_string(), badge), (search.query.clone(), text)];
+
+        let caret = seg_len(&left);
+
+        if caret < width {
+            frame.set_cursor_position((area.x + caret as u16, area.y));
+        }
+
+        (left, vec![(" Enter: next match  Esc: close ".to_string(), dim)])
     } else if conflict {
         let buf = app.buffer.as_ref().unwrap();
 
@@ -1255,7 +1259,7 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect, pal: UiPalette) {
             vec![(format!("Ln {}, Col {} ", buf.cursor_line + 1, buf.cursor_col + 1), warn)],
         )
     } else if let Some(buf) = &app.buffer {
-        let focus = match app.focus {
+        let mode = match app.focus {
             Focus::Tree => "TREE",
 
             Focus::Editor if buf.read_only => "READ",
@@ -1263,17 +1267,16 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect, pal: UiPalette) {
             Focus::Editor => "EDIT",
         };
 
-        let mut left = vec![
-            (format!(" [{focus}] "), badge),
-            (buf.path.display().to_string(), text),
-        ];
+        let mut left = vec![(format!(" {mode}  "), badge)];
+
+        left.extend(path_segs(app, &buf.path, pal));
 
         if buf.modified {
-            left.push(("*".to_string(), warn));
+            left.push((" ●".to_string(), warn));
         }
 
         if !app.status.is_empty() {
-            left.push((format!("  {}", app.status), flash_style(app.status_ok)));
+            left.push((format!("  {}", app.status), flash_style(app.status_ok, pal)));
         }
 
         let mut right = Vec::new();
@@ -1284,24 +1287,21 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect, pal: UiPalette) {
             right.push((format!("{hint}   "), text));
         }
 
-        if let Some(seg) = lean_status(app, buf, dim) {
+        if let Some(seg) = lean_status(app, buf, pal) {
             right.push(seg);
         }
 
-        right.push((format!("Ln {}, Col {} ", buf.cursor_line + 1, buf.cursor_col + 1), dim));
+        right.push((format!("{} · Ln {}, Col {} ", buf.hl.syntax_name(), buf.cursor_line + 1, buf.cursor_col + 1), dim));
 
         (left, right)
     } else if let Some(m) = &app.media {
         let (path, info) = match m {
             Media::Image(d) => (
-                d.path.display().to_string(),
+                &d.path,
                 format!("{} · {}×{} · {}", d.format, d.width, d.height, media::human_size(d.byte_len)),
             ),
 
-            Media::Binary(d) => (
-                d.path.display().to_string(),
-                format!("{} · {}", d.format, media::human_size(d.byte_len)),
-            ),
+            Media::Binary(d) => (&d.path, format!("{} · {}", d.format, media::human_size(d.byte_len))),
         };
 
         // An image can flip to its metadata; a binary is already showing it.
@@ -1313,43 +1313,80 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect, pal: UiPalette) {
             Media::Binary(_) => "",
         };
 
-        (
-            vec![
-                (" [VIEW] ".to_string(), badge),
-                (path, text),
-                (hint.to_string(), dim),
-            ],
-            vec![(format!("{info} "), dim)],
-        )
+        let mut left = vec![(" VIEW  ".to_string(), badge)];
+
+        left.extend(path_segs(app, path, pal));
+
+        left.push((hint.to_string(), dim));
+
+        (left, vec![(format!("{info} "), dim)])
     } else {
-        let mut left = vec![(" [TREE] ".to_string(), badge)];
+        let mode = if app.tree_visible { "TREE" } else { "HOME" };
+
+        let mut left = vec![(format!(" {mode}  "), badge)];
 
         if app.status.is_empty() {
-            left.push(("ocode".to_string(), dim));
+            left.push((app.tree.name.clone(), dim));
         } else {
-            left.push((app.status.clone(), flash_style(app.status_ok)));
+            left.push((app.status.clone(), flash_style(app.status_ok, pal)));
         }
 
-        (left, Vec::new())
+        (left, vec![(concat!("ocode ", env!("CARGO_PKG_VERSION"), " ").to_string(), dim)])
     };
+
+    render_bar(frame, area, left, right);
+}
+
+fn render_bar(frame: &mut Frame, area: Rect, mut left: Vec<Seg>, right: Vec<Seg>) {
+    let width = area.width as usize;
+
+    // The folder is what a full bar can do without: it goes before the mode
+    // and the file's name are cut into.
+    let over = (seg_len(&left) + seg_len(&right) + 1).saturating_sub(width);
+
+    if let Some((folder, _)) = left.get_mut(1).filter(|(t, _)| over > 0 && t.ends_with(MAIN_SEPARATOR)) {
+        let keep = folder.chars().count().saturating_sub(over + 1);
+
+        *folder = if keep > 0 { format!("…{}", folder.chars().skip(over + 1).collect::<String>()) } else { String::new() };
+    }
 
     frame.render_widget(Paragraph::new(compose_bar(&left, &right, width)), area);
 }
 
-fn severity_colour(severity: Severity) -> Color {
+/// A path as the bar shows it: the folder set back, the name in front. Inside
+/// the project it starts at the project's own folder, elsewhere at home.
+fn path_segs(app: &App, path: &Path, pal: UiPalette) -> [Seg; 2] {
+    let shown = match path.strip_prefix(&app.tree.root) {
+        Ok(inside) => Path::new(&app.tree.name).join(inside),
+
+        Err(_) => crate::config::from_home(path),
+    };
+
+    let folder = shown.parent().map(|p| p.display().to_string()).filter(|p| !p.is_empty());
+
+    let folder = folder.map(|p| if p.ends_with(MAIN_SEPARATOR) { p } else { format!("{p}{MAIN_SEPARATOR}") });
+
+    let name = shown.file_name().unwrap_or_default().to_string_lossy().into_owned();
+
+    [(folder.unwrap_or_default(), Style::default().fg(pal.dim)), (name, Style::default().fg(pal.fg))]
+}
+
+fn severity_colour(severity: Severity, pal: UiPalette) -> Color {
     match severity {
-        Severity::Error => ERR,
+        Severity::Error => pal.err,
 
-        Severity::Warning => WARN,
+        Severity::Warning => pal.warn,
 
-        Severity::Information | Severity::Hint => ACCENT,
+        Severity::Information | Severity::Hint => pal.accent,
     }
 }
 
 /// What Lean has to say at the cursor: the diagnostic under it (or else on its
 /// line), first line only, or that the server is starting or still checking.
-fn lean_status(app: &App, buf: &Buffer, dim: Style) -> Option<Seg> {
+fn lean_status(app: &App, buf: &Buffer, pal: UiPalette) -> Option<Seg> {
     let session = app.lean_here()?;
+
+    let dim = Style::default().fg(pal.dim);
 
     if session.starting() {
         let doing = session.last_log().map(|l| format!(": {}", clip(&l, 40))).unwrap_or_default();
@@ -1387,7 +1424,7 @@ fn lean_status(app: &App, buf: &Buffer, dim: Style) -> Option<Seg> {
 
         let key = if d.suggests() { "  (Ctrl+T)" } else { "" };
 
-        return Some((format!("{label}: {text}{key}   "), Style::default().fg(severity_colour(d.severity))));
+        return Some((format!("{label}: {text}{key}   "), Style::default().fg(severity_colour(d.severity, pal))));
     }
 
     session.checking().then(|| ("checking…   ".to_string(), dim))
@@ -1410,26 +1447,13 @@ fn headline(message: &str) -> String {
     line.replace("[apply] ", "")
 }
 
-/// At most `max` chars of `text`, marking a cut with an ellipsis.
-fn clip(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-
-    let mut cut: String = text.chars().take(max.saturating_sub(1)).collect();
-
-    cut.push('…');
-
-    cut
-}
-
 /// Green for a success flash, red for a lingering error (see `App::flash` /
 /// `App::set_error`).
-fn flash_style(ok: bool) -> Style {
+fn flash_style(ok: bool, pal: UiPalette) -> Style {
     if ok {
-        Style::default().fg(OK).add_modifier(Modifier::BOLD)
+        Style::default().fg(pal.ok).add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(ERR)
+        Style::default().fg(pal.err)
     }
 }
 
@@ -1532,20 +1556,35 @@ fn scroll_into_view(buf: &mut Buffer, height: usize, text_width: usize) {
 struct Marks<'a> {
     selection: Option<(usize, usize)>,
 
-    selection_bg: Color,
+    selected: Style,
 
     hits: &'a [(usize, usize)],
 
-    hit_bg: Color,
+    hit: Style,
 
     /// Column ranges to underline, in a colour of their own or the text's.
     underlines: Vec<(usize, usize, Option<Color>)>,
+
+    /// Columns to draw an indent guide in, where the line has nothing else.
+    guides: Vec<usize>,
+
+    guide: Color,
+}
+
+/// While finding, the selection is the match found last and stands out from the
+/// others; at other times the text keeps its own colours in it.
+fn selected_style(app: &App, pal: UiPalette) -> Style {
+    if app.search.is_some() { Style::default().bg(pal.accent).fg(pal.ink) } else { Style::default().bg(pal.selection) }
+}
+
+fn hit_style(pal: UiPalette) -> Style {
+    Style::default().bg(pal.search_match).fg(pal.fg)
 }
 
 /// Take the slice of highlighted spans visible in `[start, start + width)`
 /// display columns, expanding tabs to a single space so columns stay aligned
 /// with the cursor (which counts one column per char), and apply `marks`: the
-/// selection background, the search-match tint and the underlines.
+/// selection background, the search-match tint, the underlines and the guides.
 fn slice_spans(spans: &[(Style, String)], start: usize, width: usize, marks: &Marks) -> Vec<Span<'static>> {
     let mut out: Vec<Span<'static>> = Vec::new();
 
@@ -1553,7 +1592,7 @@ fn slice_spans(spans: &[(Style, String)], start: usize, width: usize, marks: &Ma
         return out;
     }
 
-    let stop = start + width;
+    let stop = start.saturating_add(width);
 
     let mut col = 0usize;
 
@@ -1571,9 +1610,9 @@ fn slice_spans(spans: &[(Style, String)], start: usize, width: usize, marks: &Ma
                 // The selection marks the current match, so it wins over the
                 // plain-match tint wherever both cover a cell.
                 let mut cell_style = if marks.selection.is_some_and(|(a, b)| col >= a && col < b) {
-                    style.bg(marks.selection_bg)
+                    style.patch(marks.selected)
                 } else if marks.hits.iter().any(|(a, b)| col >= *a && col < *b) {
-                    style.bg(marks.hit_bg)
+                    style.patch(marks.hit)
                 } else {
                     *style
                 };
@@ -1588,13 +1627,19 @@ fn slice_spans(spans: &[(Style, String)], start: usize, width: usize, marks: &Ma
                     }
                 }
 
+                let guided = ch == ' ' && marks.guides.contains(&col);
+
+                if guided {
+                    cell_style = cell_style.fg(marks.guide);
+                }
+
                 if chunk_style != Some(cell_style) {
                     flush_chunk(&mut out, &mut chunk, chunk_style);
 
                     chunk_style = Some(cell_style);
                 }
 
-                chunk.push(if ch == '\t' { ' ' } else { ch });
+                chunk.push(if guided { '│' } else if ch == '\t' { ' ' } else { ch });
             }
 
             col += 1;
@@ -1602,6 +1647,19 @@ fn slice_spans(spans: &[(Style, String)], start: usize, width: usize, marks: &Ma
     }
 
     flush_chunk(&mut out, &mut chunk, chunk_style);
+
+    // A blank line has no text to hold its guides, so they follow it.
+    let end = col.max(start);
+
+    let mut at = end;
+
+    for guide in marks.guides.iter().filter(|g| (end..stop).contains(g)) {
+        out.push(Span::raw(" ".repeat(guide - at)));
+
+        out.push(Span::styled("│", Style::default().fg(marks.guide)));
+
+        at = guide + 1;
+    }
 
     out
 }
@@ -2002,7 +2060,7 @@ mod tests {
 
         assert!(screen.contains("00000000"), "the hex dump starts at the top of the file");
 
-        assert!(screen.contains("[VIEW]"), "status bar marks the view");
+        assert!(screen.contains(" VIEW "), "status bar marks the view");
 
         let _ = fs::remove_dir_all(dir);
     }
@@ -2250,6 +2308,66 @@ mod tests {
         assert_eq!(x, (80 - 44) / 2, "centered horizontally");
 
         assert_eq!(y, 0, "full height, so nothing to centre vertically");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn press(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+        app.on_key(KeyEvent::new(code, modifiers));
+    }
+
+    /// A folder of files with one of them open, and no picker in the way.
+    fn open_in(name: &str, files: &[(&str, &str)]) -> (PathBuf, App) {
+        let dir = std::env::temp_dir().join(format!("ocode_look_{name}"));
+
+        let _ = fs::remove_dir_all(&dir);
+
+        fs::create_dir_all(&dir).unwrap();
+
+        for (file, text) in files {
+            fs::write(dir.join(file), text).unwrap();
+        }
+
+        let mut app = App::new(dir.join(files[0].0), false).unwrap();
+
+        app.picker = None;
+
+        (dir, app)
+    }
+
+    #[test]
+    fn indent_guides_run_through_blank_lines_and_stay_out_of_the_text() {
+        let text = "fn a() {\n    if b {\n        c();\n\n        d();\n    }\n}\n";
+
+        let (dir, mut app) = open_in("guides", &[("a.rs", text)]);
+
+        let screen = render_to_string(&mut app, 40, 10);
+
+        let rows: Vec<&str> = screen.lines().collect();
+
+        // After the three-digit number and a space.
+        for (row, code) in [(1, "│   if b {"), (2, "│   │   c();"), (3, "│   │"), (4, "│   │   d();"), (5, "│   }"), (6, "}")] {
+            assert!(rows[row].contains(&format!("{} {code}", row + 1)), "row {row}: {:?}", rows[row]);
+        }
+
+        press(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+
+        assert_eq!(app.buffer.as_ref().unwrap().selected_text().as_deref(), Some(text), "they are only drawn");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_status_bar_gives_up_the_folder_before_the_name() {
+        let (dir, mut app) = open_in("bar", &[("a_file_name.rs", "x\n")]);
+
+        let whole = format!("ocode_look_bar{}a_file_name.rs", std::path::MAIN_SEPARATOR);
+
+        assert!(render_to_string(&mut app, 80, 5).contains(&whole));
+
+        let narrow = render_to_string(&mut app, 46, 5);
+
+        assert!(narrow.contains(" EDIT ") && narrow.contains("a_file_name.rs") && narrow.contains("Ln 1, Col 1"), "{narrow}");
 
         let _ = fs::remove_dir_all(dir);
     }

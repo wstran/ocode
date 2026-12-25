@@ -5,13 +5,16 @@ mod comment;
 mod complete;
 mod config;
 mod highlight;
+mod icons;
 mod lean;
 mod lsp;
+mod measure;
 mod media;
 mod meta;
 mod shot;
 mod tree;
 mod ui;
+mod welcome;
 
 use std::io::{self, Stdout, Write};
 use std::panic;
@@ -72,6 +75,8 @@ fn main() -> Result<()> {
     }
 
     let mut app = App::new(cli.path, cli.style)?;
+
+    app.start_intro();
 
     let mut terminal = setup_terminal()?;
 

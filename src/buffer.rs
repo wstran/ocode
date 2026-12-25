@@ -10,6 +10,12 @@ use crate::abbrev::Tracked;
 use crate::highlight::HlCache;
 
 const INDENT: &str = "    ";
+
+/// Lines looked at to tell how a file is indented.
+const INDENT_SAMPLE: usize = 500;
+
+/// How far a blank line looks for the block it stands in.
+const GUIDE_REACH: usize = 64;
 const UNDO_LIMIT: usize = 600;
 
 /// Result of checking the open file against its on-disk version.
@@ -105,6 +111,9 @@ pub struct Buffer {
 
     /// Opened to read, not to edit: a library file a definition led to.
     pub read_only: bool,
+
+    /// Columns one level of indentation takes in this file.
+    indent_step: usize,
 }
 
 impl Buffer {
@@ -125,6 +134,7 @@ impl Buffer {
 
         Ok(Self {
             saved: rope.clone(),
+            indent_step: indent_step(&rope),
             rope,
             disk_mtime,
             disk_changed: false,
@@ -644,6 +654,33 @@ impl Buffer {
         self.refresh_modified();
 
         self.mark_edit(None);
+    }
+
+    /// Spaces in front of a line's text, or `None` for a blank line.
+    fn indent_of(&self, line: usize) -> Option<usize> {
+        leading_spaces(self.rope.line(line))
+    }
+
+    /// Columns in front of a line's text to draw a guide in, one for each
+    /// level the line is inside of. A blank line goes with those around it.
+    pub fn guides(&self, line: usize) -> Vec<usize> {
+        if self.is_markdown() || self.hl.syntax_name() == "Plain Text" {
+            return Vec::new();
+        }
+
+        let indent = self.indent_of(line).unwrap_or_else(|| {
+            let above = (line.saturating_sub(GUIDE_REACH)..line).rev().find_map(|l| self.indent_of(l));
+
+            let below = (line + 1..=self.last_line().min(line + GUIDE_REACH)).find_map(|l| self.indent_of(l));
+
+            above.min(below).unwrap_or(0)
+        });
+
+        (0..indent).step_by(self.indent_step).filter(|column| column + self.indent_step <= indent).collect()
+    }
+
+    pub fn is_markdown(&self) -> bool {
+        self.hl.syntax_name().starts_with("Markdown")
     }
 
     /// Lean files get the unicode input of Lean's own editors.
@@ -1570,6 +1607,30 @@ fn byte_to_char(s: &str, byte_idx: usize) -> usize {
 }
 
 #[allow(dead_code)]
+fn leading_spaces(line: ropey::RopeSlice) -> Option<usize> {
+    let spaces = line.chars().take_while(|c| *c == ' ').count();
+
+    line.chars().nth(spaces).filter(|c| !c.is_whitespace()).map(|_| spaces)
+}
+
+/// The indentation a file uses: its most common step from one line to a deeper
+/// one below it.
+fn indent_step(rope: &Rope) -> usize {
+    let mut seen = [0; 9];
+
+    let mut above = 0;
+
+    for spaces in rope.lines().take(INDENT_SAMPLE).filter_map(leading_spaces) {
+        if let Some(count) = seen.get_mut(spaces.saturating_sub(above)).filter(|_| spaces > above + 1) {
+            *count += 1;
+        }
+
+        above = spaces;
+    }
+
+    (2..seen.len()).rev().filter(|step| seen[*step] > 0).max_by_key(|step| seen[*step]).unwrap_or(INDENT.len())
+}
+
 /// The folder a file is in. For a bare name that is the current one, and not
 /// the empty path the name's parent is.
 pub fn parent_dir(path: &Path) -> PathBuf {
@@ -1591,6 +1652,7 @@ mod tests {
 
         Buffer {
             saved: rope.clone(),
+            indent_step: indent_step(&rope),
             rope,
             path: PathBuf::from("test.rs"),
             cursor_line: 0,
@@ -1663,6 +1725,25 @@ mod tests {
         assert_eq!(parent_dir(Path::new("src/ui.rs")), Path::new("src"));
 
         assert_eq!(parent_dir(Path::new("/a.rs")), Path::new("/"));
+    }
+
+    #[test]
+    fn the_indentation_of_a_file_is_told_from_its_text() {
+        for (text, step) in [
+            ("a:\n  b:\n    c: 1\n  d: 2\n", 2),
+            ("def f():\n    if x:\n        y()\n", 4),
+            ("/**\n * doc\n */\nfn a() {\n    b();\n}\n", 4),
+            ("no indentation\n", 4),
+            ("func a() {\n\tb()\n}\n", 4),
+        ] {
+            assert_eq!(indent_step(&Rope::from_str(text)), step, "{text:?}");
+        }
+
+        let b = buf_lang("fn a() {\n    b(\n        c,\n\n        d,\n    );\n\n}\n\nfn e() {}\n", "Rust");
+
+        let guides: Vec<Vec<usize>> = (0..10).map(|line| b.guides(line)).collect();
+
+        assert_eq!(guides, [vec![], vec![0], vec![0, 4], vec![0, 4], vec![0, 4], vec![0], vec![], vec![], vec![], vec![]]);
     }
 
     #[test]

@@ -9,6 +9,8 @@ Each scheme is distributed under the MIT License by its respective author.
 ocode redistributes the unmodified .tmTheme files; copyright remains with the
 original authors.
 
+Lunarpunk was made for ocode and comes under ocode's own MIT License.
+
   Dracula          https://github.com/dracula/sublime
   One Dark         https://github.com/andresmichel/one-dark-theme
   One Half Dark    https://github.com/sonph/onehalf

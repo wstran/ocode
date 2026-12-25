@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
@@ -55,35 +55,41 @@ fn sub_dirs(leaf: &str) -> Vec<PathBuf> {
 
 pub fn themes_dir_display() -> String {
     config_dir()
-        .map(|p| p.join("themes").display().to_string())
+        .map(|p| from_home(&p.join("themes")).display().to_string())
         .unwrap_or_else(|| "~/.config/ocode/themes".to_string())
 }
 
-/// The theme name persisted from the last picker selection, if any. Falls back
-/// to the pre-rename location so an existing choice is not silently lost.
+/// A path the way a person writes it: the home folder as `~`.
+pub fn from_home(path: &Path) -> PathBuf {
+    match home().and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
+        Some(inside) => Path::new("~").join(inside),
+
+        None => path.to_path_buf(),
+    }
+}
+
+/// The theme name persisted from the last picker selection, if any.
 pub fn saved_theme() -> Option<String> {
+    setting("theme")
+}
+
+/// The value of a `key = value` line of the config file. Falls back to the
+/// pre-rename location so an existing choice is not silently lost.
+pub fn setting(key: &str) -> Option<String> {
     [config_dir(), legacy_config_dir()]
         .into_iter()
         .flatten()
-        .find_map(|dir| read_theme(&dir.join(CONFIG_FILE)))
+        .find_map(|dir| read_setting(&dir.join(CONFIG_FILE), key))
 }
 
-fn read_theme(path: &PathBuf) -> Option<String> {
+fn read_setting(path: &PathBuf, key: &str) -> Option<String> {
     let content = fs::read_to_string(path).ok()?;
 
-    for line in content.lines() {
-        if let Some((key, value)) = line.split_once('=') {
-            if key.trim() == "theme" {
-                let value = value.trim();
-
-                if !value.is_empty() {
-                    return Some(value.to_string());
-                }
-            }
-        }
-    }
-
-    None
+    content
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .find(|(k, v)| k.trim() == key && !v.trim().is_empty())
+        .map(|(_, v)| v.trim().to_string())
 }
 
 pub fn save_theme(name: &str) -> Result<()> {
@@ -93,7 +99,20 @@ pub fn save_theme(name: &str) -> Result<()> {
 
     fs::create_dir_all(&dir)?;
 
-    fs::write(dir.join(CONFIG_FILE), format!("theme = {name}\n"))?;
+    let path = dir.join(CONFIG_FILE);
+
+    let mut text = format!("theme = {name}\n");
+
+    // The other settings are the user's: only the theme line is replaced.
+    for line in fs::read_to_string(&path).unwrap_or_default().lines() {
+        if line.split_once('=').is_none_or(|(k, _)| k.trim() != "theme") {
+            text.push_str(line);
+
+            text.push('\n');
+        }
+    }
+
+    fs::write(path, text)?;
 
     Ok(())
 }
@@ -130,6 +149,17 @@ mod tests {
         assert!(root.join(APP_DIR).join(CONFIG_FILE).exists(), "written under the new name");
 
         assert_eq!(saved_theme().as_deref(), Some("One Dark"));
+
+        // Choosing a theme leaves the other settings as they were.
+        fs::write(root.join(APP_DIR).join(CONFIG_FILE), "icons = off\ntheme = One Dark\n# mine\n").unwrap();
+
+        save_theme("Dracula").unwrap();
+
+        assert_eq!(saved_theme().as_deref(), Some("Dracula"));
+
+        assert_eq!(setting("icons").as_deref(), Some("off"));
+
+        assert!(fs::read_to_string(root.join(APP_DIR).join(CONFIG_FILE)).unwrap().contains("# mine"));
 
         match previous {
             Some(v) => unsafe { std::env::set_var("XDG_CONFIG_HOME", v) },

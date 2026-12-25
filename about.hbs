@@ -1,0 +1,14 @@
+ocode is MIT, see LICENSE. It is built from the libraries below and carries
+themes, grammars and a table of abbreviations by others; these are their
+licences.
+{{#each licenses}}
+
+========================================
+{{{name}}}
+{{#each used_by}}
+  {{crate.name}} {{crate.version}}{{#if crate.repository}}  {{{crate.repository}}}{{/if}}
+{{/each}}
+========================================
+
+{{{text}}}
+{{/each}}

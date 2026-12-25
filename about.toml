@@ -1,0 +1,13 @@
+# Which licences `cargo about` may gather for THIRD-PARTY-LICENSES.txt in the
+# release archives: the same as in deny.toml.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true

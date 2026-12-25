@@ -1,0 +1,122 @@
+name: Release
+
+# A tag builds and publishes. Started by hand, it only builds, to see that it
+# would work.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, system: macos-latest }
+          - { target: x86_64-apple-darwin, system: macos-latest }
+          - { target: x86_64-unknown-linux-musl, system: ubuntu-latest }
+          - { target: aarch64-unknown-linux-musl, system: ubuntu-24.04-arm }
+          - { target: x86_64-pc-windows-msvc, system: windows-latest }
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: The tag is the version
+        if: github.ref_type == 'tag'
+        run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+
+      - run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add "$TARGET"
+
+      - run: cargo build --release --locked --target "$TARGET"
+
+      # Every binary here can run on the machine that built it, the one for
+      # Intel Macs through Rosetta.
+      - name: It starts
+        run: |
+          "target/$TARGET/release/ocode" --version
+
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-about
+
+      - name: Pack it, with every licence that asks to come along
+        run: |
+          name="ocode-$TARGET"
+          mkdir "$name"
+          cp README.md CHANGELOG.md LICENSE "$name/"
+          cargo about generate --locked --target "$TARGET" about.hbs > "$name/THIRD-PARTY-LICENSES.txt"
+          for part in themes syntaxes lean; do
+            for file in NOTICE LICENSE; do
+              if [ -f "assets/$part/$file" ]; then
+                printf '\n\n%s\n%s\n\n' "assets/$part/$file" "========================================" >> "$name/THIRD-PARTY-LICENSES.txt"
+                cat "assets/$part/$file" >> "$name/THIRD-PARTY-LICENSES.txt"
+              fi
+            done
+          done
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp "target/$TARGET/release/ocode.exe" "$name/"
+            7z a "$name.zip" "$name"
+          else
+            cp "target/$TARGET/release/ocode" "$name/"
+            tar czf "$name.tar.gz" "$name"
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ocode-${{ matrix.target }}
+          path: |
+            ocode-*.tar.gz
+            ocode-*.zip
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: packed
+          merge-multiple: true
+
+      - run: cd packed && sha256sum ocode-* | tee SHA256SUMS
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: packed/ocode-*
+
+      - name: Publish it with its part of the changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v version="$version" '/^## /{ on = ($2 == version); next } on' CHANGELOG.md > notes.md
+          test -s notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md packed/*

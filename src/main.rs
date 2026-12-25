@@ -14,7 +14,6 @@ mod media;
 mod meta;
 mod pictures;
 mod reader;
-mod shot;
 mod tex;
 mod tree;
 mod ui;
